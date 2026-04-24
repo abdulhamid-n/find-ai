@@ -128,6 +128,45 @@ class GameConfig:
 DEFAULT_CONFIG = GameConfig()
 
 
+# ---------- Exceptions ----------
+
+class GameError(Exception):
+    pass
+
+
+class UnknownRoom(GameError):
+    pass
+
+
+class AlreadyInRoom(GameError):
+    pass
+
+
+class RoomFull(GameError):
+    pass
+
+
+class RoomNotOpen(GameError):
+    pass
+
+
+class NotHost(GameError):
+    pass
+
+
+class NotEnoughPlayers(GameError):
+    pass
+
+
+# ---------- ID generation ----------
+
+_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # exclude confusing chars
+
+
+def _gen_id(rng, length: int) -> str:
+    return "".join(rng.choice(_ALPHABET) for _ in range(length))
+
+
 # Behavior class — methods added in later tasks.
 class GameEngine:
     """Holds the DB connection, LLM adapter, config, and event sink.
@@ -155,3 +194,96 @@ class GameEngine:
         self._now = now or (lambda: int(_time.time()))
         # room_id -> asyncio.Task running the phase timer
         self._timers: dict[str, asyncio.Task] = {}
+
+    async def create_room(
+        self,
+        *,
+        host_user_id: int,
+        mode: str,
+        host_display_name: str,
+        group_chat_id: Optional[int] = None,
+    ):
+        from imposter import db as _db
+
+        # Reject if host is already in an open room.
+        existing = await _db.find_open_room_for_user(self.conn, host_user_id)
+        if existing is not None:
+            raise AlreadyInRoom(existing)
+
+        assert mode in ("group", "solo")
+        now = self._now()
+        room_id = _gen_id(self.rng, 6)
+        invite_token = _gen_id(self.rng, 8)
+        await _db.insert_room(
+            self.conn,
+            room_id=room_id,
+            host_user_id=host_user_id,
+            mode=mode,
+            group_chat_id=group_chat_id,
+            invite_token=invite_token,
+            created_at=now,
+        )
+        await _db.insert_player(
+            self.conn,
+            room_id=room_id,
+            user_id=host_user_id,
+            display_name=host_display_name,
+            joined_at=now,
+        )
+        room = await _db.get_room(self.conn, room_id)
+        await self.emit(BroadcastLobby(
+            room_id=room_id,
+            text=(
+                f"Room created. Share this link to invite players:\n"
+                f"t.me/YOUR_BOT?start={invite_token}\n\n"
+                f"Minimum {self.config.min_players} players. /start_game when ready."
+            ),
+        ))
+        return room
+
+    async def join_room_by_token(
+        self, *, invite_token: str, user_id: int, display_name: str
+    ):
+        from imposter import db as _db
+
+        room = await _db.get_room_by_token(self.conn, invite_token)
+        if room is None:
+            raise UnknownRoom(invite_token)
+        if room.status == "closed":
+            raise RoomNotOpen(room.id)
+
+        # Idempotency: already joined?
+        players = await _db.get_players(self.conn, room.id)
+        if any(p.user_id == user_id for p in players):
+            return room
+
+        # Already in a different open room?
+        other = await _db.find_open_room_for_user(self.conn, user_id)
+        if other is not None and other != room.id:
+            raise AlreadyInRoom(other)
+
+        # Room full?
+        if len(players) >= self.config.max_players:
+            raise RoomFull(room.id)
+
+        now = self._now()
+        await _db.insert_player(
+            self.conn,
+            room_id=room.id,
+            user_id=user_id,
+            display_name=display_name,
+            joined_at=now,
+        )
+        await _db.touch_room(self.conn, room.id, now)
+        count = await _db.count_players_in_room(self.conn, room.id)
+        await self.emit(BroadcastLobby(
+            room_id=room.id,
+            text=f"{display_name} joined ({count}/{self.config.min_players}+).",
+        ))
+        return room
+
+    async def close_room(self, *, room_id: str, reason: str) -> None:
+        from imposter import db as _db
+
+        await _db.set_room_status(self.conn, room_id, "closed")
+        await self.emit(BroadcastRoomClosed(room_id=room_id, text=reason))

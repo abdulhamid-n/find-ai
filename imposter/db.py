@@ -312,6 +312,15 @@ async def find_open_room_for_user(conn: aiosqlite.Connection, user_id: int) -> O
     return row["room_id"] if row else None
 
 
+async def count_players_in_room(conn: aiosqlite.Connection, room_id: str) -> int:
+    cur = await conn.execute(
+        "SELECT COUNT(*) AS c FROM player WHERE room_id = ? AND left_at IS NULL",
+        (room_id,),
+    )
+    row = await cur.fetchone()
+    return int(row["c"])
+
+
 # ---------- Game / slots / rounds / answers / votes / score ----------
 # The remaining helpers are added in Tasks 8–12 as each module needs them.
 # Keeping insert helpers colocated with their first caller makes the plan
