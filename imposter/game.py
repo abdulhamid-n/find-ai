@@ -757,3 +757,47 @@ class GameEngine:
         t = self._timers.pop(room_id, None)
         if t is not None and not t.done():
             t.cancel()
+
+    async def resume_in_progress_games(self) -> None:
+        """Called once at bot startup. Resumes timer-driven phases or aborts
+        games caught mid-AI-generation."""
+        from imposter import db as _db
+
+        games = await _db.get_in_progress_games(self.conn)
+        now = self._now()
+        for g in games:
+            phase = Phase(g.current_phase)
+            elapsed = max(0, now - g.phase_started_at)
+            if phase is Phase.ANSWERING:
+                remaining = self.config.answer_window_s - elapsed
+            elif phase is Phase.DISCUSSING:
+                remaining = self.config.discussion_s - elapsed
+            elif phase is Phase.VOTING:
+                remaining = self.config.vote_window_s - elapsed
+            elif phase is Phase.REVEAL:
+                remaining = 0  # should always advance immediately
+            else:
+                # GAME_OVER / LOBBY never enter here (different status).
+                continue
+
+            # If the phase is WAY past its deadline (more than the full window
+            # in the past), we assume the bot crashed during the transition
+            # itself (most likely mid-AI-generation) — abandon.
+            window = {
+                Phase.ANSWERING: self.config.answer_window_s,
+                Phase.DISCUSSING: self.config.discussion_s,
+                Phase.VOTING: self.config.vote_window_s,
+                Phase.REVEAL: 15,
+            }[phase]
+            if elapsed > 2 * window + 30:
+                await self._abort_game(
+                    game_id=g.id,
+                    reason="Bot was restarted mid-round. Game abandoned.",
+                )
+                continue
+
+            if remaining <= 0:
+                # Deadline already passed — fire transition now.
+                await self._on_phase_timeout(game_id=g.id)
+            else:
+                self._schedule_phase_timer(game_id=g.id, seconds=remaining)
