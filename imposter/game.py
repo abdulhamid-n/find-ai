@@ -158,6 +158,22 @@ class NotEnoughPlayers(GameError):
     pass
 
 
+class AnswerTooLong(GameError):
+    pass
+
+
+class AlreadySubmitted(GameError):
+    pass
+
+
+class NotInGame(GameError):
+    pass
+
+
+class WrongPhase(GameError):
+    pass
+
+
 # ---------- ID generation ----------
 
 _ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # exclude confusing chars
@@ -381,3 +397,128 @@ class GameEngine:
         if seconds <= 0:
             return
         # Real scheduling is added in Task 11.
+
+    async def submit_answer(self, *, game_id: int, user_id: int, text: str) -> None:
+        from imposter import db as _db
+
+        if len(text) > self.config.char_cap:
+            raise AnswerTooLong(len(text))
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            raise WrongPhase("game not in progress")
+        if g.current_phase != Phase.ANSWERING.value:
+            raise WrongPhase(g.current_phase)
+        slots = await _db.get_slots(self.conn, game_id)
+        mine = next((s for s in slots if s.user_id == user_id), None)
+        if mine is None:
+            raise NotInGame(user_id)
+        if mine.kicked:
+            raise NotInGame("kicked")
+        # Already submitted?
+        existing = await _db.get_answers_for_round(self.conn, game_id, g.current_round)
+        if any(a.slot_index == mine.slot_index for a in existing):
+            raise AlreadySubmitted(mine.slot_index)
+
+        await _db.insert_answer(
+            self.conn,
+            game_id=game_id,
+            round_number=g.current_round,
+            slot_index=mine.slot_index,
+            body=text,
+            is_ai=False,
+            now=self._now(),
+        )
+
+        # Have all active humans submitted?
+        active_human_slots = [s for s in slots if s.user_id is not None and not s.kicked]
+        submitted_slots = {
+            a.slot_index
+            for a in await _db.get_answers_for_round(self.conn, game_id, g.current_round)
+            if not a.is_ai
+        }
+        if submitted_slots >= {s.slot_index for s in active_human_slots}:
+            await self._close_answer_window(game_id=game_id)
+
+    async def _close_answer_window(self, *, game_id: int) -> None:
+        """Called when all active humans submitted, or when the 45s timer expires.
+
+        Generates the AI answer (if not already), then transitions to REVEAL.
+        """
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        rnd = g.current_round
+        # Cancel any pending timer for this game.
+        self._cancel_timer(room_id=g.room_id)
+
+        # If AI has not yet answered for this round, generate.
+        existing = await _db.get_answers_for_round(self.conn, game_id, rnd)
+        if not any(a.is_ai for a in existing):
+            await self._generate_ai_answer(game_id=game_id, round_number=rnd)
+
+        await self._reveal_round(game_id=game_id, round_number=rnd)
+
+    async def _generate_ai_answer(self, *, game_id: int, round_number: int) -> None:
+        from imposter import db as _db
+        from imposter import ai as _ai
+
+        rounds = await _db.get_rounds(self.conn, game_id)
+        q = next(r.question for r in rounds if r.round_number == round_number)
+
+        # Build style corpus across rounds 1..round_number (only human answers).
+        all_ans = await _db.get_all_answers_for_game(self.conn, game_id)
+        style_corpus: dict[int, list[str]] = {}
+        for a in all_ans:
+            if a.is_ai:
+                continue
+            if a.round_number > round_number:
+                continue
+            style_corpus.setdefault(a.round_number, []).append(a.body)
+
+        persona = self._persona_by_game.get(game_id, "You are a casual chatter.")
+        prompt = _ai.build_prompt(persona=persona, question=q, style_corpus=style_corpus)
+
+        try:
+            body = await _ai.with_retries(
+                lambda: self.llm.generate_answer(prompt),
+                max_attempts=3,
+                base_delay=2.0,
+            )
+        except Exception as exc:
+            await self._abort_game(game_id=game_id, reason=f"AI unavailable: {exc!r}")
+            return
+
+        body = (body or "").strip()
+        if len(body) > self.config.char_cap:
+            body = body[: self.config.char_cap]
+
+        g = await _db.get_game(self.conn, game_id)
+        await _db.insert_answer(
+            self.conn,
+            game_id=game_id,
+            round_number=round_number,
+            slot_index=g.ai_slot,
+            body=body,
+            is_ai=True,
+            now=self._now(),
+        )
+
+    async def _abort_game(self, *, game_id: int, reason: str) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        now = self._now()
+        await _db.set_game_status(self.conn, game_id, "abandoned", now)
+        await _db.set_room_status(self.conn, g.room_id, "open")
+        await self.emit(AbortGame(room_id=g.room_id, reason=reason))
+
+    async def _reveal_round(self, *, game_id: int, round_number: int) -> None:
+        """Stub. Full implementation in Task 11 (phase transitions)."""
+        # Intentionally minimal here so Task 10's tests can pass. Task 11
+        # replaces this body with the real REVEAL → DISCUSSING transition.
+        pass
+
+    def _cancel_timer(self, *, room_id: str) -> None:
+        t = self._timers.pop(room_id, None)
+        if t is not None and not t.done():
+            t.cancel()

@@ -472,3 +472,62 @@ async def mark_round_revealed(conn: aiosqlite.Connection, game_id: int, round_nu
         (now, game_id, round_number),
     )
     await conn.commit()
+
+
+# ---------- Answer ----------
+
+async def insert_answer(
+    conn: aiosqlite.Connection,
+    *,
+    game_id: int,
+    round_number: int,
+    slot_index: int,
+    body: str,
+    is_ai: bool,
+    now: int,
+) -> None:
+    await conn.execute(
+        "INSERT INTO answer (game_id, round_number, slot_index, body, submitted_at, is_ai)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (game_id, round_number, slot_index, body, now, 1 if is_ai else 0),
+    )
+    await conn.commit()
+
+
+async def get_answers_for_round(conn: aiosqlite.Connection, game_id: int, round_number: int) -> list[Answer]:
+    cur = await conn.execute(
+        "SELECT * FROM answer WHERE game_id = ? AND round_number = ?"
+        " ORDER BY slot_index",
+        (game_id, round_number),
+    )
+    rows = await cur.fetchall()
+    return [
+        Answer(
+            game_id=r["game_id"],
+            round_number=r["round_number"],
+            slot_index=r["slot_index"],
+            body=r["body"],
+            submitted_at=r["submitted_at"],
+            is_ai=bool(r["is_ai"]),
+        )
+        for r in rows
+    ]
+
+
+async def get_all_answers_for_game(conn: aiosqlite.Connection, game_id: int) -> list[Answer]:
+    cur = await conn.execute(
+        "SELECT * FROM answer WHERE game_id = ? ORDER BY round_number, slot_index",
+        (game_id,),
+    )
+    rows = await cur.fetchall()
+    return [
+        Answer(
+            game_id=r["game_id"],
+            round_number=r["round_number"],
+            slot_index=r["slot_index"],
+            body=r["body"],
+            submitted_at=r["submitted_at"],
+            is_ai=bool(r["is_ai"]),
+        )
+        for r in rows
+    ]
