@@ -7,3 +7,5 @@ venv/
 *.db-wal
 .env
 .pytest_cache/
+*.egg-info/
+dist/

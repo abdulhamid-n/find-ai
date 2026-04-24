@@ -1,1 +1,1 @@
-"""Configuration constants. Expanded in Task 14."""
+"""Runtime configuration."""
