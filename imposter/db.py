@@ -321,7 +321,154 @@ async def count_players_in_room(conn: aiosqlite.Connection, room_id: str) -> int
     return int(row["c"])
 
 
-# ---------- Game / slots / rounds / answers / votes / score ----------
-# The remaining helpers are added in Tasks 8–12 as each module needs them.
-# Keeping insert helpers colocated with their first caller makes the plan
-# easier to review. All SQL for those tables still lives in this file.
+# ---------- Game ----------
+
+async def insert_game(
+    conn: aiosqlite.Connection,
+    *,
+    room_id: str,
+    ai_slot: int,
+    current_phase: str,
+    now: int,
+) -> int:
+    cur = await conn.execute(
+        "INSERT INTO game (room_id, status, ai_slot, current_phase, current_round,"
+        " phase_started_at, started_at)"
+        " VALUES (?, 'in_progress', ?, ?, 1, ?, ?)",
+        (room_id, ai_slot, current_phase, now, now),
+    )
+    await conn.commit()
+    return int(cur.lastrowid)
+
+
+def _row_to_game(row) -> Optional[Game]:
+    if row is None:
+        return None
+    return Game(
+        id=row["id"],
+        room_id=row["room_id"],
+        status=row["status"],
+        ai_slot=row["ai_slot"],
+        current_phase=row["current_phase"],
+        current_round=row["current_round"],
+        phase_started_at=row["phase_started_at"],
+        started_at=row["started_at"],
+        completed_at=row["completed_at"],
+    )
+
+
+async def get_game(conn: aiosqlite.Connection, game_id: int) -> Optional[Game]:
+    cur = await conn.execute("SELECT * FROM game WHERE id = ?", (game_id,))
+    return _row_to_game(await cur.fetchone())
+
+
+async def get_active_game_for_room(conn: aiosqlite.Connection, room_id: str) -> Optional[Game]:
+    cur = await conn.execute(
+        "SELECT * FROM game WHERE room_id = ? AND status = 'in_progress'"
+        " ORDER BY id DESC LIMIT 1",
+        (room_id,),
+    )
+    return _row_to_game(await cur.fetchone())
+
+
+async def get_in_progress_games(conn: aiosqlite.Connection) -> list[Game]:
+    cur = await conn.execute(
+        "SELECT * FROM game WHERE status = 'in_progress' ORDER BY id"
+    )
+    rows = await cur.fetchall()
+    return [_row_to_game(r) for r in rows]
+
+
+async def update_game_phase(
+    conn: aiosqlite.Connection,
+    *,
+    game_id: int,
+    phase: str,
+    round_number: int,
+    phase_started_at: int,
+) -> None:
+    await conn.execute(
+        "UPDATE game SET current_phase=?, current_round=?, phase_started_at=?"
+        " WHERE id=?",
+        (phase, round_number, phase_started_at, game_id),
+    )
+    await conn.commit()
+
+
+async def set_game_status(conn: aiosqlite.Connection, game_id: int, status: str, completed_at: Optional[int]) -> None:
+    await conn.execute(
+        "UPDATE game SET status=?, completed_at=? WHERE id=?",
+        (status, completed_at, game_id),
+    )
+    await conn.commit()
+
+
+# ---------- Slot ----------
+
+async def insert_slots(conn: aiosqlite.Connection, *, game_id: int, slots: list[tuple[int, Optional[int], str]]) -> None:
+    # slots: [(slot_index, user_id_or_None, fake_name)]
+    await conn.executemany(
+        "INSERT INTO slot (game_id, slot_index, user_id, fake_name) VALUES (?, ?, ?, ?)",
+        [(game_id, i, uid, name) for i, uid, name in slots],
+    )
+    await conn.commit()
+
+
+async def get_slots(conn: aiosqlite.Connection, game_id: int) -> list[Slot]:
+    cur = await conn.execute(
+        "SELECT * FROM slot WHERE game_id = ? ORDER BY slot_index", (game_id,)
+    )
+    rows = await cur.fetchall()
+    return [
+        Slot(
+            game_id=r["game_id"],
+            slot_index=r["slot_index"],
+            user_id=r["user_id"],
+            fake_name=r["fake_name"],
+            kicked=bool(r["kicked"]),
+        )
+        for r in rows
+    ]
+
+
+async def mark_slot_kicked(conn: aiosqlite.Connection, game_id: int, slot_index: int) -> None:
+    await conn.execute(
+        "UPDATE slot SET kicked = 1 WHERE game_id = ? AND slot_index = ?",
+        (game_id, slot_index),
+    )
+    await conn.commit()
+
+
+# ---------- Round ----------
+
+async def insert_rounds(conn: aiosqlite.Connection, *, game_id: int, questions: list[str], now: int) -> None:
+    await conn.executemany(
+        "INSERT INTO round (game_id, round_number, question, started_at) VALUES (?, ?, ?, ?)",
+        [(game_id, i + 1, q, now) for i, q in enumerate(questions)],
+    )
+    await conn.commit()
+
+
+async def get_rounds(conn: aiosqlite.Connection, game_id: int) -> list[Round]:
+    cur = await conn.execute(
+        "SELECT * FROM round WHERE game_id = ? ORDER BY round_number", (game_id,)
+    )
+    rows = await cur.fetchall()
+    return [
+        Round(
+            game_id=r["game_id"],
+            round_number=r["round_number"],
+            question=r["question"],
+            started_at=r["started_at"],
+            revealed_at=r["revealed_at"],
+        )
+        for r in rows
+    ]
+
+
+async def mark_round_revealed(conn: aiosqlite.Connection, game_id: int, round_number: int, now: int) -> None:
+    await conn.execute(
+        "UPDATE round SET revealed_at = ? WHERE game_id = ? AND round_number = ?",
+        (now, game_id, round_number),
+    )
+    await conn.commit()

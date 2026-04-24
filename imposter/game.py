@@ -287,3 +287,97 @@ class GameEngine:
 
         await _db.set_room_status(self.conn, room_id, "closed")
         await self.emit(BroadcastRoomClosed(room_id=room_id, text=reason))
+
+    async def begin_game(self, *, room_id: str, requester_user_id: int):
+        from imposter import db as _db
+        from imposter.content import names as _names
+        from imposter.content import persona as _persona
+        from imposter.content import questions as _questions
+
+        room = await _db.get_room(self.conn, room_id)
+        if room is None:
+            raise UnknownRoom(room_id)
+        if room.host_user_id != requester_user_id:
+            raise NotHost(room_id)
+        if room.status != "open":
+            raise RoomNotOpen(room_id)
+
+        players = await _db.get_players(self.conn, room_id)
+        if len(players) < self.config.min_players:
+            raise NotEnoughPlayers(len(players))
+
+        now = self._now()
+        n_slots = len(players) + 1  # + AI
+        picked_names = _names.pick(n_slots, rng=self.rng)
+        # Shuffle player ordering so humans can't infer each other's slot index.
+        shuffled_players = list(players)
+        self.rng.shuffle(shuffled_players)
+        ai_slot = self.rng.randrange(n_slots)
+
+        slot_rows: list[tuple[int, Optional[int], str]] = []
+        human_cursor = 0
+        for i in range(n_slots):
+            if i == ai_slot:
+                slot_rows.append((i, None, picked_names[i]))
+            else:
+                slot_rows.append((i, shuffled_players[human_cursor].user_id, picked_names[i]))
+                human_cursor += 1
+
+        qs = _questions.pick(
+            _questions.load_default(),
+            self.config.rounds_per_game,
+            exclude=[],
+            rng=self.rng,
+        )
+
+        await _db.set_room_status(self.conn, room_id, "playing")
+        game_id = await _db.insert_game(
+            self.conn,
+            room_id=room_id,
+            ai_slot=ai_slot,
+            current_phase=Phase.ANSWERING.value,
+            now=now,
+        )
+        await _db.insert_slots(self.conn, game_id=game_id, slots=slot_rows)
+        await _db.insert_rounds(self.conn, game_id=game_id, questions=qs, now=now)
+
+        # Store per-game persona in memory only (small state, fine to lose on restart).
+        if not hasattr(self, "_persona_by_game"):
+            self._persona_by_game: dict[int, str] = {}
+        self._persona_by_game[game_id] = _persona.pick(rng=self.rng)
+
+        # Emit BroadcastLobby + AskPlayer to each human.
+        await self.emit(BroadcastLobby(
+            room_id=room_id,
+            text=f"Game started. {n_slots} players (including the AI). Round 1 coming up...",
+        ))
+        await self._ask_humans_for_answer(game_id=game_id, round_number=1)
+        # Schedule answer-window timer.
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.answer_window_s)
+        return await _db.get_game(self.conn, game_id)
+
+    async def _ask_humans_for_answer(self, *, game_id: int, round_number: int):
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        rounds = await _db.get_rounds(self.conn, game_id)
+        q = next(r.question for r in rounds if r.round_number == round_number)
+        slots = await _db.get_slots(self.conn, game_id)
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            await self.emit(AskPlayer(
+                room_id=g.room_id,
+                user_id=s.user_id,
+                text=(
+                    f"Round {round_number} — Question:\n\n{q}\n\n"
+                    f"Reply here with your answer. {self.config.answer_window_s}s."
+                ),
+            ))
+
+    def _schedule_phase_timer(self, *, game_id: int, seconds: int):
+        # Full timer logic lives in Task 11. Stub here returns immediately
+        # when seconds == 0 (unit-test mode).
+        if seconds <= 0:
+            return
+        # Real scheduling is added in Task 11.
