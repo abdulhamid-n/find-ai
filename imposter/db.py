@@ -1,0 +1,302 @@
+"""SQLite layer. All SQL lives here. Callers use typed helpers."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import aiosqlite
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS room (
+    id TEXT PRIMARY KEY,
+    host_user_id INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('group','solo')),
+    group_chat_id INTEGER,
+    invite_token TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open','playing','closed')),
+    created_at INTEGER NOT NULL,
+    last_activity_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS player (
+    room_id TEXT NOT NULL REFERENCES room(id),
+    user_id INTEGER NOT NULL,
+    display_name TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    left_at INTEGER,
+    PRIMARY KEY (room_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS game (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL REFERENCES room(id),
+    status TEXT NOT NULL
+        CHECK (status IN ('in_progress','completed','abandoned')),
+    ai_slot INTEGER NOT NULL,
+    current_phase TEXT NOT NULL,
+    current_round INTEGER NOT NULL DEFAULT 1,
+    phase_started_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS slot (
+    game_id INTEGER NOT NULL REFERENCES game(id),
+    slot_index INTEGER NOT NULL,
+    user_id INTEGER,
+    fake_name TEXT NOT NULL,
+    kicked INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (game_id, slot_index)
+);
+
+CREATE TABLE IF NOT EXISTS round (
+    game_id INTEGER NOT NULL REFERENCES game(id),
+    round_number INTEGER NOT NULL CHECK (round_number BETWEEN 1 AND 3),
+    question TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    revealed_at INTEGER,
+    PRIMARY KEY (game_id, round_number)
+);
+
+CREATE TABLE IF NOT EXISTS answer (
+    game_id INTEGER NOT NULL,
+    round_number INTEGER NOT NULL,
+    slot_index INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    submitted_at INTEGER NOT NULL,
+    is_ai INTEGER NOT NULL CHECK (is_ai IN (0,1)),
+    PRIMARY KEY (game_id, round_number, slot_index),
+    FOREIGN KEY (game_id, round_number) REFERENCES round(game_id, round_number),
+    FOREIGN KEY (game_id, slot_index) REFERENCES slot(game_id, slot_index)
+);
+
+CREATE TABLE IF NOT EXISTS vote (
+    game_id INTEGER NOT NULL,
+    voter_user_id INTEGER NOT NULL,
+    target_slot INTEGER NOT NULL,
+    cast_at INTEGER NOT NULL,
+    correct INTEGER NOT NULL CHECK (correct IN (0,1)),
+    PRIMARY KEY (game_id, voter_user_id),
+    FOREIGN KEY (game_id) REFERENCES game(id)
+);
+
+CREATE TABLE IF NOT EXISTS score (
+    room_id TEXT NOT NULL REFERENCES room(id),
+    user_id INTEGER NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    games INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_invite_token ON room(invite_token);
+CREATE INDEX IF NOT EXISTS idx_room_status ON room(status);
+CREATE INDEX IF NOT EXISTS idx_game_room_status ON game(room_id, status);
+CREATE INDEX IF NOT EXISTS idx_player_user_id ON player(user_id);
+"""
+
+
+@dataclass(frozen=True)
+class Room:
+    id: str
+    host_user_id: int
+    mode: str
+    group_chat_id: Optional[int]
+    invite_token: str
+    status: str
+    created_at: int
+    last_activity_at: int
+
+
+@dataclass(frozen=True)
+class Player:
+    room_id: str
+    user_id: int
+    display_name: str
+    joined_at: int
+    left_at: Optional[int]
+
+
+@dataclass(frozen=True)
+class Game:
+    id: int
+    room_id: str
+    status: str
+    ai_slot: int
+    current_phase: str
+    current_round: int
+    phase_started_at: int
+    started_at: int
+    completed_at: Optional[int]
+
+
+@dataclass(frozen=True)
+class Slot:
+    game_id: int
+    slot_index: int
+    user_id: Optional[int]
+    fake_name: str
+    kicked: bool
+
+
+@dataclass(frozen=True)
+class Round:
+    game_id: int
+    round_number: int
+    question: str
+    started_at: int
+    revealed_at: Optional[int]
+
+
+@dataclass(frozen=True)
+class Answer:
+    game_id: int
+    round_number: int
+    slot_index: int
+    body: str
+    submitted_at: int
+    is_ai: bool
+
+
+@dataclass(frozen=True)
+class Vote:
+    game_id: int
+    voter_user_id: int
+    target_slot: int
+    cast_at: int
+    correct: bool
+
+
+async def connect(path: str) -> aiosqlite.Connection:
+    conn = await aiosqlite.connect(path)
+    await conn.execute("PRAGMA foreign_keys = ON")
+    await conn.execute("PRAGMA journal_mode = WAL")
+    conn.row_factory = aiosqlite.Row
+    return conn
+
+
+async def init_schema(conn: aiosqlite.Connection) -> None:
+    await conn.executescript(SCHEMA)
+    await conn.commit()
+
+
+# ---------- Room ----------
+
+async def insert_room(
+    conn: aiosqlite.Connection,
+    *,
+    room_id: str,
+    host_user_id: int,
+    mode: str,
+    group_chat_id: Optional[int],
+    invite_token: str,
+    created_at: int,
+) -> None:
+    await conn.execute(
+        "INSERT INTO room (id, host_user_id, mode, group_chat_id, invite_token,"
+        " status, created_at, last_activity_at)"
+        " VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
+        (room_id, host_user_id, mode, group_chat_id, invite_token, created_at, created_at),
+    )
+    await conn.commit()
+
+
+def _row_to_room(row) -> Optional[Room]:
+    if row is None:
+        return None
+    return Room(
+        id=row["id"],
+        host_user_id=row["host_user_id"],
+        mode=row["mode"],
+        group_chat_id=row["group_chat_id"],
+        invite_token=row["invite_token"],
+        status=row["status"],
+        created_at=row["created_at"],
+        last_activity_at=row["last_activity_at"],
+    )
+
+
+async def get_room(conn, room_id: str) -> Optional[Room]:
+    cur = await conn.execute("SELECT * FROM room WHERE id = ?", (room_id,))
+    return _row_to_room(await cur.fetchone())
+
+
+async def get_room_by_token(conn, invite_token: str) -> Optional[Room]:
+    cur = await conn.execute(
+        "SELECT * FROM room WHERE invite_token = ?", (invite_token,)
+    )
+    return _row_to_room(await cur.fetchone())
+
+
+async def set_room_status(conn, room_id: str, status: str) -> None:
+    await conn.execute("UPDATE room SET status = ? WHERE id = ?", (status, room_id))
+    await conn.commit()
+
+
+async def touch_room(conn, room_id: str, now: int) -> None:
+    await conn.execute(
+        "UPDATE room SET last_activity_at = ? WHERE id = ?", (now, room_id)
+    )
+    await conn.commit()
+
+
+# ---------- Player ----------
+
+async def insert_player(
+    conn,
+    *,
+    room_id: str,
+    user_id: int,
+    display_name: str,
+    joined_at: int,
+) -> None:
+    await conn.execute(
+        "INSERT OR IGNORE INTO player (room_id, user_id, display_name, joined_at)"
+        " VALUES (?, ?, ?, ?)",
+        (room_id, user_id, display_name, joined_at),
+    )
+    await conn.commit()
+
+
+async def get_players(conn, room_id: str) -> list[Player]:
+    cur = await conn.execute(
+        "SELECT * FROM player WHERE room_id = ? AND left_at IS NULL"
+        " ORDER BY joined_at",
+        (room_id,),
+    )
+    rows = await cur.fetchall()
+    return [
+        Player(
+            room_id=r["room_id"],
+            user_id=r["user_id"],
+            display_name=r["display_name"],
+            joined_at=r["joined_at"],
+            left_at=r["left_at"],
+        )
+        for r in rows
+    ]
+
+
+async def mark_player_left(conn, room_id: str, user_id: int, now: int) -> None:
+    await conn.execute(
+        "UPDATE player SET left_at = ? WHERE room_id = ? AND user_id = ?",
+        (now, room_id, user_id),
+    )
+    await conn.commit()
+
+
+async def find_open_room_for_user(conn, user_id: int) -> Optional[str]:
+    cur = await conn.execute(
+        "SELECT p.room_id FROM player p JOIN room r ON p.room_id = r.id"
+        " WHERE p.user_id = ? AND p.left_at IS NULL"
+        " AND r.status IN ('open','playing') LIMIT 1",
+        (user_id,),
+    )
+    row = await cur.fetchone()
+    return row["room_id"] if row else None
+
+
+# ---------- Game / slots / rounds / answers / votes / score ----------
+# The remaining helpers are added in Tasks 8–12 as each module needs them.
+# Keeping insert helpers colocated with their first caller makes the plan
+# easier to review. All SQL for those tables still lives in this file.
