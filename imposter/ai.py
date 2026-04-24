@@ -1,8 +1,8 @@
-"""LLM adapter. The only file that knows Anthropic exists.
+"""LLM adapter. The only file that knows LLM provider SDKs exist.
 
-Everything outside this module calls the LLMAdapter Protocol. Swap the
-implementation (e.g. to Gemini) by writing a new class that satisfies the
-Protocol and constructing that class in bot.py instead of ClaudeHaikuAdapter.
+Everything outside this module calls the LLMAdapter Protocol. Swap providers
+by constructing a different adapter class in bot.py. Two are shipped:
+ClaudeHaikuAdapter (Anthropic) and GeminiFlashAdapter (Google).
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Awaitable, Callable, Optional, Protocol, TypeVar
 log = logging.getLogger(__name__)
 
 ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
+GEMINI_MODEL = "gemini-flash-latest"  # alias to current Flash — override via env
 
 _ANTI_PATTERNS = (
     "Rules:\n"
@@ -111,6 +112,35 @@ class ClaudeHaikuAdapter:
             if text:
                 parts.append(text)
         return "".join(parts).strip()
+
+
+class GeminiFlashAdapter:
+    """Concrete LLMAdapter backed by Google's Gemini Flash.
+
+    Default model `gemini-flash-latest` resolves to the current Flash model.
+    Override via the `model` parameter (e.g. "gemini-3-flash-latest" or a
+    specific dated version).
+    """
+
+    def __init__(self, api_key: str, model: str = GEMINI_MODEL):
+        from google import genai
+
+        self._client = genai.Client(api_key=api_key)
+        self._model = model
+
+    async def generate_answer(self, prompt: Prompt) -> str:
+        from google.genai import types
+
+        response = await self._client.aio.models.generate_content(
+            model=self._model,
+            contents=prompt.user,
+            config=types.GenerateContentConfig(
+                system_instruction=prompt.system,
+                temperature=prompt.temperature,
+                max_output_tokens=prompt.max_tokens,
+            ),
+        )
+        return (response.text or "").strip()
 
 
 T = TypeVar("T")

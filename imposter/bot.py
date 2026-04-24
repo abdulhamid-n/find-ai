@@ -18,13 +18,31 @@ logging.basicConfig(
 log = logging.getLogger("imposter.bot")
 
 
+def _build_llm(settings: Settings):
+    if settings.llm_provider == "anthropic":
+        assert settings.anthropic_api_key
+        kwargs = {"api_key": settings.anthropic_api_key}
+        if settings.llm_model:
+            kwargs["model"] = settings.llm_model
+        log.info("LLM: Anthropic (%s)", settings.llm_model or ai.ANTHROPIC_MODEL)
+        return ai.ClaudeHaikuAdapter(**kwargs)
+    if settings.llm_provider == "google":
+        assert settings.google_api_key
+        kwargs = {"api_key": settings.google_api_key}
+        if settings.llm_model:
+            kwargs["model"] = settings.llm_model
+        log.info("LLM: Google Gemini (%s)", settings.llm_model or ai.GEMINI_MODEL)
+        return ai.GeminiFlashAdapter(**kwargs)
+    raise RuntimeError(f"Unknown llm_provider: {settings.llm_provider}")
+
+
 async def build_application(settings: Settings):
     from telegram.ext import Application
 
     conn = await db.connect(settings.db_path)
     await db.init_schema(conn)
 
-    llm = ai.ClaudeHaikuAdapter(api_key=settings.anthropic_api_key)
+    llm = _build_llm(settings)
     application = Application.builder().token(settings.telegram_token).build()
     # Event sink + engine are wired up in handlers.register (Task 16).
     from imposter import handlers
@@ -42,7 +60,18 @@ async def build_application(settings: Settings):
     return application
 
 
+def _load_dotenv_if_present() -> None:
+    """Load .env from cwd or repo root if it exists. No-op if file missing
+    or python-dotenv isn't installed (dev/test environments)."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv()
+
+
 async def _run() -> None:
+    _load_dotenv_if_present()
     settings = Settings.load()
     application = await build_application(settings)
     log.info("Imposter bot starting up.")
