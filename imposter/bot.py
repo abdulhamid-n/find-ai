@@ -32,10 +32,13 @@ async def build_application(settings: Settings):
     engine = game.GameEngine(
         conn=conn, llm=llm, emit=handlers.build_event_sink(application, settings),
     )
-    await engine.resume_in_progress_games()
-    handlers.register(application, engine=engine, settings=settings)
+    # bot_data must be populated BEFORE resume_in_progress_games() because the
+    # event sink's _broadcast reads application.bot_data["conn"] and an AbortGame
+    # (or any other event) can fire during resume.
     application.bot_data["engine"] = engine
     application.bot_data["conn"] = conn
+    await engine.resume_in_progress_games()
+    handlers.register(application, engine=engine, settings=settings)
     return application
 
 
