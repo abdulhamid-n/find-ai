@@ -391,12 +391,79 @@ class GameEngine:
                 ),
             ))
 
-    def _schedule_phase_timer(self, *, game_id: int, seconds: int):
-        # Full timer logic lives in Task 11. Stub here returns immediately
-        # when seconds == 0 (unit-test mode).
+    def _schedule_phase_timer(self, *, game_id: int, seconds: int) -> None:
+        """Schedule the next phase-boundary transition for this game.
+
+        Caller must have ALREADY updated game.current_phase and
+        phase_started_at to reflect the phase we're entering.
+        """
         if seconds <= 0:
+            # Tests frequently use 0 to disable automatic phase advance.
             return
-        # Real scheduling is added in Task 11.
+
+        async def _fire():
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                return
+            try:
+                await self._on_phase_timeout(game_id=game_id)
+            except Exception as exc:  # pragma: no cover — log and move on
+                import logging
+                logging.getLogger(__name__).exception(
+                    "phase timeout for game %d failed: %r", game_id, exc
+                )
+
+        async def _setup_and_fire():
+            await _fire()
+
+        task = asyncio.create_task(_setup_and_fire())
+        asyncio.create_task(self._register_timer(game_id=game_id, task=task))
+
+    async def _register_timer(self, *, game_id: int, task: asyncio.Task) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is not None:
+            self._timers[g.room_id] = task
+
+    async def _on_phase_timeout(self, *, game_id: int) -> None:
+        """The timer for game's current phase expired — advance."""
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            return
+        # Remove ourselves from _timers before calling any method that might
+        # invoke _cancel_timer — otherwise _cancel_timer would cancel the
+        # currently-running task (this one), injecting CancelledError at the
+        # next await point and silently aborting the transition.
+        self._timers.pop(g.room_id, None)
+        phase = Phase(g.current_phase)
+        if phase is Phase.ANSWERING:
+            # Kick anyone who didn't submit.
+            await self._kick_nonresponders(game_id=game_id, round_number=g.current_round)
+            await self._close_answer_window(game_id=game_id)
+        elif phase is Phase.DISCUSSING:
+            await self._end_discussion(game_id=game_id)
+        elif phase is Phase.VOTING:
+            await self._close_voting(game_id=game_id)
+        else:
+            pass  # Other phases don't use this timer.
+
+    async def _kick_nonresponders(self, *, game_id: int, round_number: int) -> None:
+        from imposter import db as _db
+
+        slots = await _db.get_slots(self.conn, game_id)
+        answered = {
+            a.slot_index
+            for a in await _db.get_answers_for_round(self.conn, game_id, round_number)
+        }
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            if s.slot_index not in answered:
+                await _db.mark_slot_kicked(self.conn, game_id, s.slot_index)
 
     async def submit_answer(self, *, game_id: int, user_id: int, text: str) -> None:
         from imposter import db as _db
@@ -513,9 +580,119 @@ class GameEngine:
         await self.emit(AbortGame(room_id=g.room_id, reason=reason))
 
     async def _reveal_round(self, *, game_id: int, round_number: int) -> None:
-        """Stub. Full implementation in Task 11 (phase transitions)."""
-        # Intentionally minimal here so Task 10's tests can pass. Task 11
-        # replaces this body with the real REVEAL → DISCUSSING transition.
+        """Transition ANSWERING → REVEAL → DISCUSSING for round_number."""
+        from imposter import db as _db
+
+        now = self._now()
+        await _db.mark_round_revealed(self.conn, game_id, round_number, now)
+        # Move to REVEAL.
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.REVEAL.value,
+            round_number=round_number, phase_started_at=now,
+        )
+        g = await _db.get_game(self.conn, game_id)
+        slots = await _db.get_slots(self.conn, game_id)
+        answers = await _db.get_answers_for_round(self.conn, game_id, round_number)
+
+        # Build the (fake_name, body) list, excluding kicked slots UNLESS they
+        # have an answer from this round (we don't retroactively erase).
+        slot_by_index = {s.slot_index: s for s in slots}
+        shown: list[tuple[int, str, str]] = []
+        for a in answers:
+            s = slot_by_index[a.slot_index]
+            if s.kicked and round_number > 1 and not any(
+                x.slot_index == s.slot_index and x.round_number == round_number
+                for x in answers
+            ):
+                continue
+            shown.append((a.slot_index, s.fake_name, a.body))
+
+        self.rng.shuffle(shown)
+        await self.emit(BroadcastReveal(
+            room_id=g.room_id,
+            round_number=round_number,
+            answers=[(name, body) for _i, name, body in shown],
+        ))
+
+        # Move to DISCUSSING immediately.
+        now2 = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.DISCUSSING.value,
+            round_number=round_number, phase_started_at=now2,
+        )
+        await self.emit(BroadcastDiscussionOpen(
+            room_id=g.room_id,
+            round_number=round_number,
+            duration_s=self.config.discussion_s,
+        ))
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.discussion_s)
+
+    async def _end_discussion(self, *, game_id: int) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g.current_round < self.config.rounds_per_game:
+            # Next round.
+            now = self._now()
+            next_round = g.current_round + 1
+            await _db.update_game_phase(
+                self.conn, game_id=game_id, phase=Phase.ANSWERING.value,
+                round_number=next_round, phase_started_at=now,
+            )
+            await self._ask_humans_for_answer(game_id=game_id, round_number=next_round)
+            self._schedule_phase_timer(
+                game_id=game_id, seconds=self.config.answer_window_s
+            )
+        else:
+            await self._begin_voting(game_id=game_id)
+
+    async def _begin_voting(self, *, game_id: int) -> None:
+        from imposter import db as _db
+
+        now = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.VOTING.value,
+            round_number=self.config.rounds_per_game, phase_started_at=now,
+        )
+        g = await _db.get_game(self.conn, game_id)
+        slots = await _db.get_slots(self.conn, game_id)
+        all_answers = await _db.get_all_answers_for_game(self.conn, game_id)
+
+        # Build summary lines per slot: "Dilnoza:\n  R1: ...\n  R2: ...\n  R3: ..."
+        by_slot: dict[int, list[str]] = {}
+        slot_names = {s.slot_index: s.fake_name for s in slots}
+        for a in all_answers:
+            by_slot.setdefault(a.slot_index, []).append(
+                f"  R{a.round_number}: {a.body}"
+            )
+        summary_blocks: list[str] = []
+        # Stable display order = slot_index
+        for idx in sorted(by_slot):
+            summary_blocks.append(f"{slot_names[idx]}:\n" + "\n".join(by_slot[idx]))
+        summary = "\n\n".join(summary_blocks)
+
+        # Build inline keyboard: one button per non-kicked slot, excluding the
+        # voter's own slot. Callback data = "vote:<game_id>:<slot_index>".
+        buttons_base: list[tuple[str, str]] = [
+            (s.fake_name, f"vote:{game_id}:{s.slot_index}")
+            for s in slots
+            if not s.kicked
+        ]
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            my_buttons = [b for b in buttons_base if not b[1].endswith(f":{s.slot_index}")]
+            await self.emit(AskPlayer(
+                room_id=g.room_id,
+                user_id=s.user_id,
+                text=f"All 3 rounds done. Who's the AI?\n\n{summary}",
+                buttons=my_buttons,
+            ))
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.vote_window_s)
+
+    async def _close_voting(self, *, game_id: int) -> None:
+        """Hand off to scoring + final reveal. Real body in Task 12."""
+        # Task 12 fills this in.
         pass
 
     def _cancel_timer(self, *, room_id: str) -> None:
