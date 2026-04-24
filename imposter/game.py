@@ -398,34 +398,36 @@ class GameEngine:
         phase_started_at to reflect the phase we're entering.
         """
         if seconds <= 0:
-            # Tests frequently use 0 to disable automatic phase advance.
             return
 
-        async def _fire():
+        async def _run():
+            # One sync DB lookup at task start so we know the room_id for
+            # registration. If the game vanished, bail.
+            from imposter import db as _db
+
+            g = await _db.get_game(self.conn, game_id)
+            if g is None:
+                return
+            room_id = g.room_id
+            # Register self so _cancel_timer can find us.
+            self._timers[room_id] = asyncio.current_task()
             try:
                 await asyncio.sleep(seconds)
             except asyncio.CancelledError:
                 return
+            finally:
+                # Remove ourselves BEFORE firing so downstream cancellation
+                # can't kill the running timeout handler.
+                self._timers.pop(room_id, None)
             try:
                 await self._on_phase_timeout(game_id=game_id)
-            except Exception as exc:  # pragma: no cover — log and move on
+            except Exception as exc:
                 import logging
                 logging.getLogger(__name__).exception(
                     "phase timeout for game %d failed: %r", game_id, exc
                 )
 
-        async def _setup_and_fire():
-            await _fire()
-
-        task = asyncio.create_task(_setup_and_fire())
-        asyncio.create_task(self._register_timer(game_id=game_id, task=task))
-
-    async def _register_timer(self, *, game_id: int, task: asyncio.Task) -> None:
-        from imposter import db as _db
-
-        g = await _db.get_game(self.conn, game_id)
-        if g is not None:
-            self._timers[g.room_id] = task
+        asyncio.create_task(_run())
 
     async def _on_phase_timeout(self, *, game_id: int) -> None:
         """The timer for game's current phase expired — advance."""
@@ -594,18 +596,11 @@ class GameEngine:
         slots = await _db.get_slots(self.conn, game_id)
         answers = await _db.get_answers_for_round(self.conn, game_id, round_number)
 
-        # Build the (fake_name, body) list, excluding kicked slots UNLESS they
-        # have an answer from this round (we don't retroactively erase).
         slot_by_index = {s.slot_index: s for s in slots}
-        shown: list[tuple[int, str, str]] = []
-        for a in answers:
-            s = slot_by_index[a.slot_index]
-            if s.kicked and round_number > 1 and not any(
-                x.slot_index == s.slot_index and x.round_number == round_number
-                for x in answers
-            ):
-                continue
-            shown.append((a.slot_index, s.fake_name, a.body))
+        shown: list[tuple[int, str, str]] = [
+            (a.slot_index, slot_by_index[a.slot_index].fake_name, a.body)
+            for a in answers
+        ]
 
         self.rng.shuffle(shown)
         await self.emit(BroadcastReveal(
