@@ -96,6 +96,12 @@ CREATE INDEX IF NOT EXISTS idx_player_user_id ON player(user_id);
 """
 
 
+# NOTE on bool columns: SQLite stores booleans as INTEGER (0/1). Row-to-dataclass
+# helpers added in later tasks must explicitly cast with bool(row["col"]) so the
+# dataclass fields (Slot.kicked, Answer.is_ai, Vote.correct) hold real bools,
+# not ints that happen to be truthy.
+
+
 @dataclass(frozen=True)
 class Room:
     id: str
@@ -167,6 +173,14 @@ class Vote:
     correct: bool
 
 
+@dataclass(frozen=True)
+class Score:
+    room_id: str
+    user_id: int
+    points: int
+    games: int
+
+
 async def connect(path: str) -> aiosqlite.Connection:
     conn = await aiosqlite.connect(path)
     await conn.execute("PRAGMA foreign_keys = ON")
@@ -216,24 +230,24 @@ def _row_to_room(row) -> Optional[Room]:
     )
 
 
-async def get_room(conn, room_id: str) -> Optional[Room]:
+async def get_room(conn: aiosqlite.Connection, room_id: str) -> Optional[Room]:
     cur = await conn.execute("SELECT * FROM room WHERE id = ?", (room_id,))
     return _row_to_room(await cur.fetchone())
 
 
-async def get_room_by_token(conn, invite_token: str) -> Optional[Room]:
+async def get_room_by_token(conn: aiosqlite.Connection, invite_token: str) -> Optional[Room]:
     cur = await conn.execute(
         "SELECT * FROM room WHERE invite_token = ?", (invite_token,)
     )
     return _row_to_room(await cur.fetchone())
 
 
-async def set_room_status(conn, room_id: str, status: str) -> None:
+async def set_room_status(conn: aiosqlite.Connection, room_id: str, status: str) -> None:
     await conn.execute("UPDATE room SET status = ? WHERE id = ?", (status, room_id))
     await conn.commit()
 
 
-async def touch_room(conn, room_id: str, now: int) -> None:
+async def touch_room(conn: aiosqlite.Connection, room_id: str, now: int) -> None:
     await conn.execute(
         "UPDATE room SET last_activity_at = ? WHERE id = ?", (now, room_id)
     )
@@ -243,13 +257,15 @@ async def touch_room(conn, room_id: str, now: int) -> None:
 # ---------- Player ----------
 
 async def insert_player(
-    conn,
+    conn: aiosqlite.Connection,
     *,
     room_id: str,
     user_id: int,
     display_name: str,
     joined_at: int,
 ) -> None:
+    """Insert a player. Uses INSERT OR IGNORE — callers must check membership
+    before calling if they need to distinguish "new join" from "already in room"."""
     await conn.execute(
         "INSERT OR IGNORE INTO player (room_id, user_id, display_name, joined_at)"
         " VALUES (?, ?, ?, ?)",
@@ -258,7 +274,7 @@ async def insert_player(
     await conn.commit()
 
 
-async def get_players(conn, room_id: str) -> list[Player]:
+async def get_players(conn: aiosqlite.Connection, room_id: str) -> list[Player]:
     cur = await conn.execute(
         "SELECT * FROM player WHERE room_id = ? AND left_at IS NULL"
         " ORDER BY joined_at",
@@ -277,7 +293,7 @@ async def get_players(conn, room_id: str) -> list[Player]:
     ]
 
 
-async def mark_player_left(conn, room_id: str, user_id: int, now: int) -> None:
+async def mark_player_left(conn: aiosqlite.Connection, room_id: str, user_id: int, now: int) -> None:
     await conn.execute(
         "UPDATE player SET left_at = ? WHERE room_id = ? AND user_id = ?",
         (now, room_id, user_id),
@@ -285,7 +301,7 @@ async def mark_player_left(conn, room_id: str, user_id: int, now: int) -> None:
     await conn.commit()
 
 
-async def find_open_room_for_user(conn, user_id: int) -> Optional[str]:
+async def find_open_room_for_user(conn: aiosqlite.Connection, user_id: int) -> Optional[str]:
     cur = await conn.execute(
         "SELECT p.room_id FROM player p JOIN room r ON p.room_id = r.id"
         " WHERE p.user_id = ? AND p.left_at IS NULL"
