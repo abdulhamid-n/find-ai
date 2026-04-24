@@ -531,3 +531,63 @@ async def get_all_answers_for_game(conn: aiosqlite.Connection, game_id: int) -> 
         )
         for r in rows
     ]
+
+
+# ---------- Vote ----------
+
+async def insert_vote(
+    conn: aiosqlite.Connection,
+    *,
+    game_id: int,
+    voter_user_id: int,
+    target_slot: int,
+    now: int,
+    correct: bool,
+) -> None:
+    await conn.execute(
+        "INSERT OR REPLACE INTO vote (game_id, voter_user_id, target_slot, cast_at, correct)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (game_id, voter_user_id, target_slot, now, 1 if correct else 0),
+    )
+    await conn.commit()
+
+
+async def get_votes_for_game(conn: aiosqlite.Connection, game_id: int) -> list[Vote]:
+    cur = await conn.execute("SELECT * FROM vote WHERE game_id = ?", (game_id,))
+    rows = await cur.fetchall()
+    return [
+        Vote(
+            game_id=r["game_id"],
+            voter_user_id=r["voter_user_id"],
+            target_slot=r["target_slot"],
+            cast_at=r["cast_at"],
+            correct=bool(r["correct"]),
+        )
+        for r in rows
+    ]
+
+
+# ---------- Score ----------
+
+async def upsert_score(conn: aiosqlite.Connection, *, room_id: str, user_id: int, add_points: int, add_games: int) -> None:
+    await conn.execute(
+        "INSERT INTO score (room_id, user_id, points, games) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(room_id, user_id) DO UPDATE SET"
+        "   points = points + excluded.points,"
+        "   games = games + excluded.games",
+        (room_id, user_id, add_points, add_games),
+    )
+    await conn.commit()
+
+
+async def get_score_rows(conn: aiosqlite.Connection, room_id: str) -> list[tuple[int, int, int, str]]:
+    cur = await conn.execute(
+        "SELECT s.user_id, s.points, s.games, p.display_name"
+        " FROM score s JOIN player p"
+        "   ON p.room_id = s.room_id AND p.user_id = s.user_id"
+        " WHERE s.room_id = ?"
+        " ORDER BY s.points DESC, s.games ASC, p.display_name ASC",
+        (room_id,),
+    )
+    rows = await cur.fetchall()
+    return [(r["user_id"], r["points"], r["games"], r["display_name"]) for r in rows]

@@ -174,6 +174,10 @@ class WrongPhase(GameError):
     pass
 
 
+class AlreadyVoted(GameError):
+    pass
+
+
 # ---------- ID generation ----------
 
 _ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # exclude confusing chars
@@ -685,10 +689,69 @@ class GameEngine:
             ))
         self._schedule_phase_timer(game_id=game_id, seconds=self.config.vote_window_s)
 
+    async def submit_vote(self, *, game_id: int, voter_user_id: int, target_slot: int) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            raise WrongPhase("game not in progress")
+        if g.current_phase != Phase.VOTING.value:
+            raise WrongPhase(g.current_phase)
+        slots = await _db.get_slots(self.conn, game_id)
+        mine = next((s for s in slots if s.user_id == voter_user_id), None)
+        if mine is None or mine.kicked:
+            raise NotInGame(voter_user_id)
+
+        # Prevent voting for your own slot or a kicked slot (UI already hides, belt&braces).
+        target = next((s for s in slots if s.slot_index == target_slot), None)
+        if target is None or target.kicked or target.slot_index == mine.slot_index:
+            raise GameError("invalid target")
+
+        # Already voted?
+        existing = await _db.get_votes_for_game(self.conn, game_id)
+        if any(v.voter_user_id == voter_user_id for v in existing):
+            raise AlreadyVoted(voter_user_id)
+
+        correct = target_slot == g.ai_slot
+        await _db.insert_vote(
+            self.conn,
+            game_id=game_id,
+            voter_user_id=voter_user_id,
+            target_slot=target_slot,
+            now=self._now(),
+            correct=correct,
+        )
+
+        # All active humans voted?
+        active_humans = [s.user_id for s in slots if s.user_id is not None and not s.kicked]
+        voters = {v.voter_user_id for v in await _db.get_votes_for_game(self.conn, game_id)}
+        if voters >= set(active_humans):
+            await self._close_voting(game_id=game_id)
+
     async def _close_voting(self, *, game_id: int) -> None:
-        """Hand off to scoring + final reveal. Real body in Task 12."""
-        # Task 12 fills this in.
-        pass
+        from imposter import db as _db
+        from imposter import scoring as _scoring
+
+        self._cancel_timer(room_id=(await _db.get_game(self.conn, game_id)).room_id)
+        settlement = await _scoring.settle_game(self.conn, game_id=game_id)
+
+        g = await _db.get_game(self.conn, game_id)
+        await self.emit(BroadcastFinal(
+            room_id=g.room_id,
+            ai_fake_name=settlement.ai_fake_name,
+            correct_voter_names=settlement.correct_voter_names,
+            wrong_voter_names=settlement.wrong_voter_names,
+            leaderboard_lines=settlement.leaderboard_lines,
+        ))
+
+        # Transition to GAME_OVER; room reopens so host can start another game.
+        now = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.GAME_OVER.value,
+            round_number=g.current_round, phase_started_at=now,
+        )
+        await _db.set_game_status(self.conn, game_id, "completed", now)
+        await _db.set_room_status(self.conn, g.room_id, "open")
 
     def _cancel_timer(self, *, room_id: str) -> None:
         t = self._timers.pop(room_id, None)
