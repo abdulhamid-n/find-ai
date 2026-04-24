@@ -28,3 +28,43 @@ Everyone in the room answers the same set of questions. When answers are reveale
 - Platform: web, Telegram bot, Discord bot, native?
 - Anti-cheat: what stops a human from secretly using their own LLM to answer?
 - Always one AI, or scales with lobby size?
+
+## Running locally
+
+```bash
+git clone https://github.com/YOUR/imposter.git
+cd imposter
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[dev]'
+
+export TELEGRAM_TOKEN=your-bot-token
+export ANTHROPIC_API_KEY=your-anthropic-key
+export BOT_USERNAME=your_bot_without_at
+export DB_PATH=./imposter.db
+
+python -m imposter.bot
+```
+
+## Running tests
+
+```bash
+pytest
+```
+
+## Deploying to a VPS
+
+See [`deploy/README.md`](deploy/README.md).
+
+## Generating a fresh question bank
+
+```bash
+python scripts/generate_questions.py --count 220 --out data/questions.json
+python scripts/validate_questions.py data/questions.json
+git add data/questions.json && git commit -m "Regenerate question bank"
+```
+
+## Project docs
+
+- Design spec: [`docs/superpowers/specs/2026-04-24-imposter-design.md`](docs/superpowers/specs/2026-04-24-imposter-design.md)
+- Implementation plan: [`docs/superpowers/plans/2026-04-24-imposter-implementation.md`](docs/superpowers/plans/2026-04-24-imposter-implementation.md)

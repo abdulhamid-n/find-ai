@@ -1,0 +1,803 @@
+"""Game state machine. The only module that owns game rules.
+
+This module is *Telegram-unaware*. It emits Event objects; a caller
+(handlers.py in production, a test sink in tests) translates those into
+actual Telegram API calls or records them for assertion.
+
+Behavior methods (create_room, join_room, begin_game, submit_answer,
+submit_vote, advance_phase, etc.) are added in Tasks 8–12. This task
+only lays down types.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Awaitable, Callable, Optional, Union
+
+
+class Phase(str, Enum):
+    LOBBY = "lobby"
+    ANSWERING = "answering"
+    REVEAL = "reveal"
+    DISCUSSING = "discussing"
+    VOTING = "voting"
+    FINAL_REVEAL = "final_reveal"
+    GAME_OVER = "game_over"
+
+
+# ---------- Events ----------
+# These are the only things game.py emits outward. handlers.py translates
+# each into a Telegram action. Tests collect them for assertions.
+
+@dataclass(frozen=True)
+class AskPlayer:
+    """DM a specific player a prompt (question or vote)."""
+    room_id: str
+    user_id: int
+    text: str
+    # Optional inline-keyboard spec: list of (button_label, callback_data).
+    buttons: Optional[list[tuple[str, str]]] = None
+
+
+@dataclass(frozen=True)
+class BroadcastLobby:
+    """Announce lobby state (join/leave/start) to every participant."""
+    room_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class BroadcastReveal:
+    """Post a round's revealed answers."""
+    room_id: str
+    round_number: int
+    # [(fake_name, answer_text)] in shuffle order.
+    answers: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class BroadcastDiscussionOpen:
+    room_id: str
+    round_number: int
+    duration_s: int
+
+
+@dataclass(frozen=True)
+class BroadcastDiscussionMessage:
+    """Solo-mode anonymous relay: rebroadcast a player message to all."""
+    room_id: str
+    text: str  # already prefixed "Anonymous: ..."
+
+
+@dataclass(frozen=True)
+class BroadcastFinal:
+    """End-of-game reveal + leaderboard."""
+    room_id: str
+    ai_fake_name: str
+    correct_voter_names: list[str]
+    wrong_voter_names: list[str]
+    leaderboard_lines: list[str]  # pre-rendered
+
+
+@dataclass(frozen=True)
+class BroadcastRoomClosed:
+    room_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class AbortGame:
+    """Tell participants the game is abandoned (AI failure, crash recovery)."""
+    room_id: str
+    reason: str
+
+
+Event = Union[
+    AskPlayer,
+    BroadcastLobby,
+    BroadcastReveal,
+    BroadcastDiscussionOpen,
+    BroadcastDiscussionMessage,
+    BroadcastFinal,
+    BroadcastRoomClosed,
+    AbortGame,
+]
+
+
+EventSink = Callable[[Event], Awaitable[None]]
+"""Async callable that handles one emitted event. In production, handlers.py
+provides this; in tests, a list-collector does."""
+
+
+@dataclass
+class GameConfig:
+    """Tunable constants. Overridable in tests for fast timers."""
+    answer_window_s: int = 45
+    reveal_pause_s: int = 5
+    discussion_s: int = 45
+    vote_window_s: int = 60
+    drama_pause_s: int = 10
+    room_idle_timeout_s: int = 30 * 60
+    min_players: int = 4
+    max_players: int = 10
+    char_cap: int = 200
+    rounds_per_game: int = 3
+
+
+DEFAULT_CONFIG = GameConfig()
+
+
+# ---------- Exceptions ----------
+
+class GameError(Exception):
+    pass
+
+
+class UnknownRoom(GameError):
+    pass
+
+
+class AlreadyInRoom(GameError):
+    pass
+
+
+class RoomFull(GameError):
+    pass
+
+
+class RoomNotOpen(GameError):
+    pass
+
+
+class NotHost(GameError):
+    pass
+
+
+class NotEnoughPlayers(GameError):
+    pass
+
+
+class AnswerTooLong(GameError):
+    pass
+
+
+class AlreadySubmitted(GameError):
+    pass
+
+
+class NotInGame(GameError):
+    pass
+
+
+class WrongPhase(GameError):
+    pass
+
+
+class AlreadyVoted(GameError):
+    pass
+
+
+# ---------- ID generation ----------
+
+_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # exclude confusing chars
+
+
+def _gen_id(rng, length: int) -> str:
+    return "".join(rng.choice(_ALPHABET) for _ in range(length))
+
+
+# Behavior class — methods added in later tasks.
+class GameEngine:
+    """Holds the DB connection, LLM adapter, config, and event sink.
+
+    Methods added in Tasks 8–12.
+    """
+
+    def __init__(
+        self,
+        conn,
+        llm,
+        emit: EventSink,
+        config: GameConfig = DEFAULT_CONFIG,
+        rng=None,
+        now=None,
+    ):
+        import random
+        import time as _time
+
+        self.conn = conn
+        self.llm = llm
+        self.emit = emit
+        self.config = config
+        self.rng = rng or random.Random()
+        self._now = now or (lambda: int(_time.time()))
+        # room_id -> asyncio.Task running the phase timer
+        self._timers: dict[str, asyncio.Task] = {}
+
+    async def create_room(
+        self,
+        *,
+        host_user_id: int,
+        mode: str,
+        host_display_name: str,
+        group_chat_id: Optional[int] = None,
+    ):
+        from imposter import db as _db
+
+        # Reject if host is already in an open room.
+        existing = await _db.find_open_room_for_user(self.conn, host_user_id)
+        if existing is not None:
+            raise AlreadyInRoom(existing)
+
+        assert mode in ("group", "solo")
+        now = self._now()
+        room_id = _gen_id(self.rng, 6)
+        invite_token = _gen_id(self.rng, 8)
+        await _db.insert_room(
+            self.conn,
+            room_id=room_id,
+            host_user_id=host_user_id,
+            mode=mode,
+            group_chat_id=group_chat_id,
+            invite_token=invite_token,
+            created_at=now,
+        )
+        await _db.insert_player(
+            self.conn,
+            room_id=room_id,
+            user_id=host_user_id,
+            display_name=host_display_name,
+            joined_at=now,
+        )
+        room = await _db.get_room(self.conn, room_id)
+        await self.emit(BroadcastLobby(
+            room_id=room_id,
+            text=(
+                f"Room created. Share this link to invite players:\n"
+                f"t.me/YOUR_BOT?start={invite_token}\n\n"
+                f"Minimum {self.config.min_players} players. /start_game when ready."
+            ),
+        ))
+        return room
+
+    async def join_room_by_token(
+        self, *, invite_token: str, user_id: int, display_name: str
+    ):
+        from imposter import db as _db
+
+        room = await _db.get_room_by_token(self.conn, invite_token)
+        if room is None:
+            raise UnknownRoom(invite_token)
+        if room.status == "closed":
+            raise RoomNotOpen(room.id)
+
+        # Idempotency: already joined?
+        players = await _db.get_players(self.conn, room.id)
+        if any(p.user_id == user_id for p in players):
+            return room
+
+        # Already in a different open room?
+        other = await _db.find_open_room_for_user(self.conn, user_id)
+        if other is not None and other != room.id:
+            raise AlreadyInRoom(other)
+
+        # Room full?
+        if len(players) >= self.config.max_players:
+            raise RoomFull(room.id)
+
+        now = self._now()
+        await _db.insert_player(
+            self.conn,
+            room_id=room.id,
+            user_id=user_id,
+            display_name=display_name,
+            joined_at=now,
+        )
+        await _db.touch_room(self.conn, room.id, now)
+        count = await _db.count_players_in_room(self.conn, room.id)
+        await self.emit(BroadcastLobby(
+            room_id=room.id,
+            text=f"{display_name} joined ({count}/{self.config.min_players}+).",
+        ))
+        return room
+
+    async def close_room(self, *, room_id: str, reason: str) -> None:
+        from imposter import db as _db
+
+        await _db.set_room_status(self.conn, room_id, "closed")
+        await self.emit(BroadcastRoomClosed(room_id=room_id, text=reason))
+
+    async def begin_game(self, *, room_id: str, requester_user_id: int):
+        from imposter import db as _db
+        from imposter.content import names as _names
+        from imposter.content import persona as _persona
+        from imposter.content import questions as _questions
+
+        room = await _db.get_room(self.conn, room_id)
+        if room is None:
+            raise UnknownRoom(room_id)
+        if room.host_user_id != requester_user_id:
+            raise NotHost(room_id)
+        if room.status != "open":
+            raise RoomNotOpen(room_id)
+
+        players = await _db.get_players(self.conn, room_id)
+        if len(players) < self.config.min_players:
+            raise NotEnoughPlayers(len(players))
+
+        now = self._now()
+        n_slots = len(players) + 1  # + AI
+        picked_names = _names.pick(n_slots, rng=self.rng)
+        # Shuffle player ordering so humans can't infer each other's slot index.
+        shuffled_players = list(players)
+        self.rng.shuffle(shuffled_players)
+        ai_slot = self.rng.randrange(n_slots)
+
+        slot_rows: list[tuple[int, Optional[int], str]] = []
+        human_cursor = 0
+        for i in range(n_slots):
+            if i == ai_slot:
+                slot_rows.append((i, None, picked_names[i]))
+            else:
+                slot_rows.append((i, shuffled_players[human_cursor].user_id, picked_names[i]))
+                human_cursor += 1
+
+        qs = _questions.pick(
+            _questions.load_default(),
+            self.config.rounds_per_game,
+            exclude=[],
+            rng=self.rng,
+        )
+
+        await _db.set_room_status(self.conn, room_id, "playing")
+        game_id = await _db.insert_game(
+            self.conn,
+            room_id=room_id,
+            ai_slot=ai_slot,
+            current_phase=Phase.ANSWERING.value,
+            now=now,
+        )
+        await _db.insert_slots(self.conn, game_id=game_id, slots=slot_rows)
+        await _db.insert_rounds(self.conn, game_id=game_id, questions=qs, now=now)
+
+        # Store per-game persona in memory only (small state, fine to lose on restart).
+        if not hasattr(self, "_persona_by_game"):
+            self._persona_by_game: dict[int, str] = {}
+        self._persona_by_game[game_id] = _persona.pick(rng=self.rng)
+
+        # Emit BroadcastLobby + AskPlayer to each human.
+        await self.emit(BroadcastLobby(
+            room_id=room_id,
+            text=f"Game started. {n_slots} players (including the AI). Round 1 coming up...",
+        ))
+        await self._ask_humans_for_answer(game_id=game_id, round_number=1)
+        # Schedule answer-window timer.
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.answer_window_s)
+        return await _db.get_game(self.conn, game_id)
+
+    async def _ask_humans_for_answer(self, *, game_id: int, round_number: int):
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        rounds = await _db.get_rounds(self.conn, game_id)
+        q = next(r.question for r in rounds if r.round_number == round_number)
+        slots = await _db.get_slots(self.conn, game_id)
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            await self.emit(AskPlayer(
+                room_id=g.room_id,
+                user_id=s.user_id,
+                text=(
+                    f"Round {round_number} — Question:\n\n{q}\n\n"
+                    f"Reply here with your answer. {self.config.answer_window_s}s."
+                ),
+            ))
+
+    def _schedule_phase_timer(self, *, game_id: int, seconds: int) -> None:
+        """Schedule the next phase-boundary transition for this game.
+
+        Caller must have ALREADY updated game.current_phase and
+        phase_started_at to reflect the phase we're entering.
+        """
+        if seconds <= 0:
+            return
+
+        async def _run():
+            # One sync DB lookup at task start so we know the room_id for
+            # registration. If the game vanished, bail.
+            from imposter import db as _db
+
+            g = await _db.get_game(self.conn, game_id)
+            if g is None:
+                return
+            room_id = g.room_id
+            # Register self so _cancel_timer can find us.
+            self._timers[room_id] = asyncio.current_task()
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                return
+            finally:
+                # Remove ourselves BEFORE firing so downstream cancellation
+                # can't kill the running timeout handler.
+                self._timers.pop(room_id, None)
+            try:
+                await self._on_phase_timeout(game_id=game_id)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "phase timeout for game %d failed: %r", game_id, exc
+                )
+
+        asyncio.create_task(_run())
+
+    async def _on_phase_timeout(self, *, game_id: int) -> None:
+        """The timer for game's current phase expired — advance."""
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            return
+        # Remove ourselves from _timers before calling any method that might
+        # invoke _cancel_timer — otherwise _cancel_timer would cancel the
+        # currently-running task (this one), injecting CancelledError at the
+        # next await point and silently aborting the transition.
+        self._timers.pop(g.room_id, None)
+        phase = Phase(g.current_phase)
+        if phase is Phase.ANSWERING:
+            # Kick anyone who didn't submit.
+            await self._kick_nonresponders(game_id=game_id, round_number=g.current_round)
+            await self._close_answer_window(game_id=game_id)
+        elif phase is Phase.DISCUSSING:
+            await self._end_discussion(game_id=game_id)
+        elif phase is Phase.VOTING:
+            await self._close_voting(game_id=game_id)
+        else:
+            pass  # Other phases don't use this timer.
+
+    async def _kick_nonresponders(self, *, game_id: int, round_number: int) -> None:
+        from imposter import db as _db
+
+        slots = await _db.get_slots(self.conn, game_id)
+        answered = {
+            a.slot_index
+            for a in await _db.get_answers_for_round(self.conn, game_id, round_number)
+        }
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            if s.slot_index not in answered:
+                await _db.mark_slot_kicked(self.conn, game_id, s.slot_index)
+
+    async def submit_answer(self, *, game_id: int, user_id: int, text: str) -> None:
+        from imposter import db as _db
+
+        if len(text) > self.config.char_cap:
+            raise AnswerTooLong(len(text))
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            raise WrongPhase("game not in progress")
+        if g.current_phase != Phase.ANSWERING.value:
+            raise WrongPhase(g.current_phase)
+        slots = await _db.get_slots(self.conn, game_id)
+        mine = next((s for s in slots if s.user_id == user_id), None)
+        if mine is None:
+            raise NotInGame(user_id)
+        if mine.kicked:
+            raise NotInGame("kicked")
+        # Already submitted?
+        existing = await _db.get_answers_for_round(self.conn, game_id, g.current_round)
+        if any(a.slot_index == mine.slot_index for a in existing):
+            raise AlreadySubmitted(mine.slot_index)
+
+        await _db.insert_answer(
+            self.conn,
+            game_id=game_id,
+            round_number=g.current_round,
+            slot_index=mine.slot_index,
+            body=text,
+            is_ai=False,
+            now=self._now(),
+        )
+
+        # Have all active humans submitted?
+        active_human_slots = [s for s in slots if s.user_id is not None and not s.kicked]
+        submitted_slots = {
+            a.slot_index
+            for a in await _db.get_answers_for_round(self.conn, game_id, g.current_round)
+            if not a.is_ai
+        }
+        if submitted_slots >= {s.slot_index for s in active_human_slots}:
+            await self._close_answer_window(game_id=game_id)
+
+    async def _close_answer_window(self, *, game_id: int) -> None:
+        """Called when all active humans submitted, or when the 45s timer expires.
+
+        Generates the AI answer (if not already), then transitions to REVEAL.
+        """
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        rnd = g.current_round
+        # Cancel any pending timer for this game.
+        self._cancel_timer(room_id=g.room_id)
+
+        # If AI has not yet answered for this round, generate.
+        existing = await _db.get_answers_for_round(self.conn, game_id, rnd)
+        if not any(a.is_ai for a in existing):
+            await self._generate_ai_answer(game_id=game_id, round_number=rnd)
+
+        await self._reveal_round(game_id=game_id, round_number=rnd)
+
+    async def _generate_ai_answer(self, *, game_id: int, round_number: int) -> None:
+        from imposter import db as _db
+        from imposter import ai as _ai
+
+        rounds = await _db.get_rounds(self.conn, game_id)
+        q = next(r.question for r in rounds if r.round_number == round_number)
+
+        # Build style corpus across rounds 1..round_number (only human answers).
+        all_ans = await _db.get_all_answers_for_game(self.conn, game_id)
+        style_corpus: dict[int, list[str]] = {}
+        for a in all_ans:
+            if a.is_ai:
+                continue
+            if a.round_number > round_number:
+                continue
+            style_corpus.setdefault(a.round_number, []).append(a.body)
+
+        persona = self._persona_by_game.get(game_id, "You are a casual chatter.")
+        prompt = _ai.build_prompt(persona=persona, question=q, style_corpus=style_corpus)
+
+        try:
+            body = await _ai.with_retries(
+                lambda: self.llm.generate_answer(prompt),
+                max_attempts=3,
+                base_delay=2.0,
+            )
+        except Exception as exc:
+            await self._abort_game(game_id=game_id, reason=f"AI unavailable: {exc!r}")
+            return
+
+        body = (body or "").strip()
+        if len(body) > self.config.char_cap:
+            body = body[: self.config.char_cap]
+
+        g = await _db.get_game(self.conn, game_id)
+        await _db.insert_answer(
+            self.conn,
+            game_id=game_id,
+            round_number=round_number,
+            slot_index=g.ai_slot,
+            body=body,
+            is_ai=True,
+            now=self._now(),
+        )
+
+    async def _abort_game(self, *, game_id: int, reason: str) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        now = self._now()
+        await _db.set_game_status(self.conn, game_id, "abandoned", now)
+        await _db.set_room_status(self.conn, g.room_id, "open")
+        await self.emit(AbortGame(room_id=g.room_id, reason=reason))
+
+    async def _reveal_round(self, *, game_id: int, round_number: int) -> None:
+        """Transition ANSWERING → REVEAL → DISCUSSING for round_number."""
+        from imposter import db as _db
+
+        now = self._now()
+        await _db.mark_round_revealed(self.conn, game_id, round_number, now)
+        # Move to REVEAL.
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.REVEAL.value,
+            round_number=round_number, phase_started_at=now,
+        )
+        g = await _db.get_game(self.conn, game_id)
+        slots = await _db.get_slots(self.conn, game_id)
+        answers = await _db.get_answers_for_round(self.conn, game_id, round_number)
+
+        slot_by_index = {s.slot_index: s for s in slots}
+        shown: list[tuple[int, str, str]] = [
+            (a.slot_index, slot_by_index[a.slot_index].fake_name, a.body)
+            for a in answers
+        ]
+
+        self.rng.shuffle(shown)
+        await self.emit(BroadcastReveal(
+            room_id=g.room_id,
+            round_number=round_number,
+            answers=[(name, body) for _i, name, body in shown],
+        ))
+
+        # Move to DISCUSSING immediately.
+        now2 = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.DISCUSSING.value,
+            round_number=round_number, phase_started_at=now2,
+        )
+        await self.emit(BroadcastDiscussionOpen(
+            room_id=g.room_id,
+            round_number=round_number,
+            duration_s=self.config.discussion_s,
+        ))
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.discussion_s)
+
+    async def _end_discussion(self, *, game_id: int) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g.current_round < self.config.rounds_per_game:
+            # Next round.
+            now = self._now()
+            next_round = g.current_round + 1
+            await _db.update_game_phase(
+                self.conn, game_id=game_id, phase=Phase.ANSWERING.value,
+                round_number=next_round, phase_started_at=now,
+            )
+            await self._ask_humans_for_answer(game_id=game_id, round_number=next_round)
+            self._schedule_phase_timer(
+                game_id=game_id, seconds=self.config.answer_window_s
+            )
+        else:
+            await self._begin_voting(game_id=game_id)
+
+    async def _begin_voting(self, *, game_id: int) -> None:
+        from imposter import db as _db
+
+        now = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.VOTING.value,
+            round_number=self.config.rounds_per_game, phase_started_at=now,
+        )
+        g = await _db.get_game(self.conn, game_id)
+        slots = await _db.get_slots(self.conn, game_id)
+        all_answers = await _db.get_all_answers_for_game(self.conn, game_id)
+
+        # Build summary lines per slot: "Dilnoza:\n  R1: ...\n  R2: ...\n  R3: ..."
+        by_slot: dict[int, list[str]] = {}
+        slot_names = {s.slot_index: s.fake_name for s in slots}
+        for a in all_answers:
+            by_slot.setdefault(a.slot_index, []).append(
+                f"  R{a.round_number}: {a.body}"
+            )
+        summary_blocks: list[str] = []
+        # Stable display order = slot_index
+        for idx in sorted(by_slot):
+            summary_blocks.append(f"{slot_names[idx]}:\n" + "\n".join(by_slot[idx]))
+        summary = "\n\n".join(summary_blocks)
+
+        # Build inline keyboard: one button per non-kicked slot, excluding the
+        # voter's own slot. Callback data = "vote:<game_id>:<slot_index>".
+        buttons_base: list[tuple[str, str]] = [
+            (s.fake_name, f"vote:{game_id}:{s.slot_index}")
+            for s in slots
+            if not s.kicked
+        ]
+        for s in slots:
+            if s.user_id is None or s.kicked:
+                continue
+            my_buttons = [b for b in buttons_base if not b[1].endswith(f":{s.slot_index}")]
+            await self.emit(AskPlayer(
+                room_id=g.room_id,
+                user_id=s.user_id,
+                text=f"All 3 rounds done. Who's the AI?\n\n{summary}",
+                buttons=my_buttons,
+            ))
+        self._schedule_phase_timer(game_id=game_id, seconds=self.config.vote_window_s)
+
+    async def submit_vote(self, *, game_id: int, voter_user_id: int, target_slot: int) -> None:
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            raise WrongPhase("game not in progress")
+        if g.current_phase != Phase.VOTING.value:
+            raise WrongPhase(g.current_phase)
+        slots = await _db.get_slots(self.conn, game_id)
+        mine = next((s for s in slots if s.user_id == voter_user_id), None)
+        if mine is None or mine.kicked:
+            raise NotInGame(voter_user_id)
+
+        # Prevent voting for your own slot or a kicked slot (UI already hides, belt&braces).
+        target = next((s for s in slots if s.slot_index == target_slot), None)
+        if target is None or target.kicked or target.slot_index == mine.slot_index:
+            raise GameError("invalid target")
+
+        # Already voted?
+        existing = await _db.get_votes_for_game(self.conn, game_id)
+        if any(v.voter_user_id == voter_user_id for v in existing):
+            raise AlreadyVoted(voter_user_id)
+
+        correct = target_slot == g.ai_slot
+        await _db.insert_vote(
+            self.conn,
+            game_id=game_id,
+            voter_user_id=voter_user_id,
+            target_slot=target_slot,
+            now=self._now(),
+            correct=correct,
+        )
+
+        # All active humans voted?
+        active_humans = [s.user_id for s in slots if s.user_id is not None and not s.kicked]
+        voters = {v.voter_user_id for v in await _db.get_votes_for_game(self.conn, game_id)}
+        if voters >= set(active_humans):
+            await self._close_voting(game_id=game_id)
+
+    async def _close_voting(self, *, game_id: int) -> None:
+        from imposter import db as _db
+        from imposter import scoring as _scoring
+
+        self._cancel_timer(room_id=(await _db.get_game(self.conn, game_id)).room_id)
+        settlement = await _scoring.settle_game(self.conn, game_id=game_id)
+
+        g = await _db.get_game(self.conn, game_id)
+        await self.emit(BroadcastFinal(
+            room_id=g.room_id,
+            ai_fake_name=settlement.ai_fake_name,
+            correct_voter_names=settlement.correct_voter_names,
+            wrong_voter_names=settlement.wrong_voter_names,
+            leaderboard_lines=settlement.leaderboard_lines,
+        ))
+
+        # Transition to GAME_OVER; room reopens so host can start another game.
+        now = self._now()
+        await _db.update_game_phase(
+            self.conn, game_id=game_id, phase=Phase.GAME_OVER.value,
+            round_number=g.current_round, phase_started_at=now,
+        )
+        await _db.set_game_status(self.conn, game_id, "completed", now)
+        await _db.set_room_status(self.conn, g.room_id, "open")
+
+    def _cancel_timer(self, *, room_id: str) -> None:
+        t = self._timers.pop(room_id, None)
+        if t is not None and not t.done():
+            t.cancel()
+
+    async def resume_in_progress_games(self) -> None:
+        """Called once at bot startup. Resumes timer-driven phases or aborts
+        games caught mid-AI-generation."""
+        from imposter import db as _db
+
+        games = await _db.get_in_progress_games(self.conn)
+        now = self._now()
+        for g in games:
+            phase = Phase(g.current_phase)
+            elapsed = max(0, now - g.phase_started_at)
+            if phase is Phase.ANSWERING:
+                remaining = self.config.answer_window_s - elapsed
+            elif phase is Phase.DISCUSSING:
+                remaining = self.config.discussion_s - elapsed
+            elif phase is Phase.VOTING:
+                remaining = self.config.vote_window_s - elapsed
+            elif phase is Phase.REVEAL:
+                remaining = 0  # should always advance immediately
+            else:
+                # GAME_OVER / LOBBY never enter here (different status).
+                continue
+
+            # If the phase is WAY past its deadline (more than the full window
+            # in the past), we assume the bot crashed during the transition
+            # itself (most likely mid-AI-generation) — abandon.
+            window = {
+                Phase.ANSWERING: self.config.answer_window_s,
+                Phase.DISCUSSING: self.config.discussion_s,
+                Phase.VOTING: self.config.vote_window_s,
+                Phase.REVEAL: 15,
+            }[phase]
+            if elapsed > 2 * window + 30:
+                await self._abort_game(
+                    game_id=g.id,
+                    reason="Bot was restarted mid-round. Game abandoned.",
+                )
+                continue
+
+            if remaining <= 0:
+                # Deadline already passed — fire transition now.
+                await self._on_phase_timeout(game_id=g.id)
+            else:
+                self._schedule_phase_timer(game_id=g.id, seconds=remaining)
