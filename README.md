@@ -1,0 +1,30 @@
+# Imposter
+
+Multiplayer Turing-test party game. Find the AI hiding among the human players — like Among Us, but the impostor is an LLM and the evidence is how it writes.
+
+## How it works
+
+Everyone in the room answers the same set of questions. When answers are revealed, players vote on which responses sound most AI-ish. The AI is trying to pass as human; the humans are trying to out it.
+
+## Rules so far
+
+- Minimum 4 players.
+- Every player gets a random, unchangeable display name. No one picks their own — this closes a leak channel where the AI might otherwise tip its hand with an odd name choice.
+- The AI is given a culturally-appropriate name that fits the lobby, so it doesn't stand out.
+- The host generates an invite link; others join through it.
+- Everyone votes each round.
+
+## AI model (undecided)
+
+- Gemini 3.1 Flash Lite
+- Claude (tier TBD)
+
+## Open questions for planning
+
+- Round structure: single vote, or multi-round elimination like Among Us?
+- Where do questions come from — pre-written bank, LLM-generated per game, or mix?
+- Answer time limits, and how we pace the AI so it doesn't answer too fast or too slow.
+- Scoring and win conditions for both sides.
+- Platform: web, Telegram bot, Discord bot, native?
+- Anti-cheat: what stops a human from secretly using their own LLM to answer?
+- Always one AI, or scales with lobby size?
