@@ -305,13 +305,16 @@ async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
             )
             for r in _ROUND_PRESETS
         ])
-        rows.append([
+        # Chunk theme buttons into rows of 4 for screen-fit.
+        theme_buttons = [
             InlineKeyboardButton(
                 f"{'✅ ' if tid == room.theme else ''}{t['name']}",
                 callback_data=f"lobby:theme:{room_id}:{tid}",
             )
             for tid, t in themes.items()
-        ])
+        ]
+        for i in range(0, len(theme_buttons), 4):
+            rows.append(theme_buttons[i:i + 4])
         rows.append([InlineKeyboardButton("✖️ End room", callback_data=f"lobby:end:{room_id}")])
     else:
         rows.append([InlineKeyboardButton("✖️ Leave room", callback_data=f"lobby:leave:{room_id}")])

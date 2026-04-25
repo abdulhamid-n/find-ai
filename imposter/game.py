@@ -286,13 +286,15 @@ class GameEngine:
             for r in round_presets
         ]
         themes = _questions.load_themes()
-        theme_row = [
+        theme_buttons = [
             (
                 f"{'✅ ' if tid == room.theme else ''}{t['name']}",
                 f"lobby:theme:{room_id}:{tid}",
             )
             for tid, t in themes.items()
         ]
+        # Chunk into rows of 4 for screen-fit on phones.
+        theme_rows = [theme_buttons[i:i + 4] for i in range(0, len(theme_buttons), 4)]
         active_theme_name = themes.get(room.theme, themes[_questions.DEFAULT_THEME])["name"]
         await self.emit(BroadcastLobby(
             room_id=room_id,
@@ -305,7 +307,7 @@ class GameEngine:
             button_rows=[
                 [("▶️ Start game", f"lobby:start:{room_id}")],
                 rounds_row,
-                theme_row,
+                *theme_rows,
                 [("✖️ End room", f"lobby:end:{room_id}")],
             ],
         ))

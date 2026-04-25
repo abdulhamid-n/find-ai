@@ -1,7 +1,7 @@
 {
   "themes": {
     "light": {
-      "name": "Light & Easy",
+      "name": "Light",
       "description": "Casual party-conversation questions. Default.",
       "questions": [
         "What's a small thing that makes you unreasonably happy?",
@@ -27,7 +27,7 @@
       ]
     },
     "hypotheticals": {
-      "name": "Hypotheticals",
+      "name": "What If",
       "description": "If-you-could and would-you-rather scenarios.",
       "questions": [
         "If you were a vegetable, which one and why?",
@@ -101,8 +101,104 @@
         "If you could replace one word in the English language, which?",
         "What's a sound that should not exist but does?"
       ]
+    },
+    "confessions": {
+      "name": "Confess",
+      "description": "Embarrassing or oddly-specific self-revelations.",
+      "questions": [
+        "What's something you secretly judge people for?",
+        "What's the dumbest thing you've spent money on?",
+        "What's a fear you have that's totally irrational?",
+        "What's the worst hairstyle you've ever had?",
+        "What's the most embarrassing song you've memorized?",
+        "What's a habit you swore you'd never have but you do now?",
+        "What's the pettiest thing you've stayed mad about?",
+        "What's the most childish thing you still enjoy?",
+        "What's an outdated opinion you still secretly hold?",
+        "What's the worst lie you got away with?",
+        "What's something you Google when no one is around?",
+        "What's a trend you fell for and now regret?",
+        "What's your most embarrassing typo or autocorrect story?",
+        "What's the most pointless skill you've spent time learning?",
+        "What's a fashion choice you regret from 5 years ago?",
+        "What's the longest you've held a grudge over something tiny?",
+        "What's a compliment you fish for from people?",
+        "What's a tab you've had open for way too long and won't close?"
+      ]
+    },
+    "flirty": {
+      "name": "Flirty",
+      "description": "Crush, dating, and mild-spice questions.",
+      "questions": [
+        "What's the most attractive non-physical trait?",
+        "What's a weird red flag that everyone ignores?",
+        "What's the worst pickup line you've ever heard?",
+        "What's a dealbreaker that everyone calls petty?",
+        "What's something you find weirdly attractive?",
+        "What's the cringiest crush you've ever had?",
+        "What's a romantic gesture that's actually overrated?",
+        "What's a song you cannot listen to with someone you like?",
+        "What's an ideal first date in one phrase?",
+        "What's a bad take on love that everyone has?",
+        "What's a love-story trope that's secretly unrealistic?",
+        "What's a romantic movie that's secretly weird if you think about it?",
+        "What's a kind of compliment that always lands?",
+        "What's the worst love advice you've gotten?",
+        "What's a tiny green flag people undervalue?",
+        "What makes a perfectly normal trait suddenly attractive?",
+        "What's a compliment you've never been given but want?",
+        "What's a song that should be illegal to play on a date?"
+      ]
+    },
+    "nostalgia": {
+      "name": "Nostalgia",
+      "description": "Childhood, memory, and 'remember when' prompts.",
+      "questions": [
+        "What's a snack from your childhood you can't find anymore?",
+        "What's a TV show you watched too much as a kid?",
+        "What's a game you played at recess that you'd play now?",
+        "What's a smell that takes you back somewhere?",
+        "What's a song from your school years that you cringe at now?",
+        "What's a toy you kept way longer than you should have?",
+        "What's a phase you had that you're glad your parents endured?",
+        "What's a hobby you tried as a kid and totally bailed on?",
+        "What's a movie you watched obsessively as a child?",
+        "What's a thing your grandparents did that you wish was still common?",
+        "What's a school subject you secretly liked?",
+        "What's a smell that means 'home' to you?",
+        "What's a kid trend that aged terribly?",
+        "What's a memory that always makes you smile?",
+        "What's a small thing about being a kid you miss the most?",
+        "What's a place from your childhood that probably looks tiny now?",
+        "What's a piece of advice from a grandparent you still use?",
+        "What's a candy you'd buy a whole bag of right now?"
+      ]
+    },
+    "deep": {
+      "name": "Deep",
+      "description": "Reflective, philosophical, slow-down questions.",
+      "questions": [
+        "What's something you used to believe and don't anymore?",
+        "What's a question you wish more people would ask themselves?",
+        "What's something that gives your life meaning right now?",
+        "What's a regret you've made peace with?",
+        "What's the most important thing nobody taught you?",
+        "What's a value you hold that's hard to explain?",
+        "What's a small kindness someone showed you that stuck?",
+        "What do you think people get wrong about happiness?",
+        "What's a fear you've outgrown?",
+        "What's something you wish you had more of, not less?",
+        "What's a piece of advice you wish you'd taken sooner?",
+        "What's a moment that quietly changed your life?",
+        "What do you think about more than you should?",
+        "What's something you're proud of that nobody knows?",
+        "What's a question without a clear answer that you keep coming back to?",
+        "What does success look like to you on a normal Tuesday?",
+        "What's a kind of failure that's actually freeing?",
+        "What's a quiet truth you've made peace with?"
+      ]
     }
   },
   "generated_at": "2026-04-25",
-  "notes": "Themed bank. Hand-curated. Re-run scripts/generate_questions.py per-theme to expand."
+  "notes": "8-theme bank. Hand-curated. Re-run scripts/generate_questions.py per-theme to expand."
 }
