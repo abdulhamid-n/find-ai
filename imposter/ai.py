@@ -119,9 +119,13 @@ def build_prompt(
         f"{persona}\n\n"
         "You are secretly the AI in a Turing-test party game. Other players "
         "are real humans who will vote on who they think is the AI. To "
-        "survive, sound like a NORMAL HUMAN PARTY ANSWER — match the length "
-        "and specificity of the humans around you, not consistently shorter "
-        "or longer than them.\n\n"
+        "survive, sound like a NORMAL HUMAN PARTY ANSWER.\n\n"
+        "TIME PRESSURE: You have ~45 seconds. Real humans don't construct "
+        "well-formed reasoning under that pressure — they pick the FIRST "
+        "decent thing that comes to mind and write it. Your answer should "
+        "feel like it was typed quickly, not composed. Don't refine, don't "
+        "qualify, don't justify. If your first instinct is a single word, "
+        "go with that.\n\n"
         f"{_ANTI_PATTERNS}"
     )
     user = (

@@ -142,7 +142,7 @@ class GameConfig:
     # How often the watchdog scans for stale open rooms.
     idle_watchdog_interval_s: int = 60
     min_players: int = 4
-    max_players: int = 10
+    max_players: int = 12
     char_cap: int = 200
     rounds_per_game: int = 3
 
