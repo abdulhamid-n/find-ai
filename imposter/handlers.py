@@ -505,6 +505,7 @@ def build_event_sink(application: Application, settings: Settings):
     async def _broadcast(room_id: str, text: str, buttons=None) -> None:
         """Send `text` to the right surface for the room (group chat or each player in DM)."""
         from imposter import db as _db
+        from telegram.error import Forbidden
 
         conn = application.bot_data["conn"]
         room = await _db.get_room(conn, room_id)
@@ -525,10 +526,17 @@ def build_event_sink(application: Application, settings: Settings):
                     await bot.send_message(
                         chat_id=p.user_id, text=text, reply_markup=markup
                     )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("DM to %d failed: %r", p.user_id, exc)
+                except Forbidden:
+                    # User blocked the bot or deactivated the account —
+                    # genuinely gone, mark them left.
+                    log.info("user %d blocked bot; marking left in room %s",
+                             p.user_id, room_id)
                     now = int(__import__("time").time())
                     await _db.mark_player_left(conn, room_id, p.user_id, now)
+                except Exception as exc:  # noqa: BLE001
+                    # Transient — rate limit, network, 5xx — log and keep
+                    # them in the lobby. Do NOT mark left.
+                    log.warning("DM to %d failed (transient): %r", p.user_id, exc)
 
     async def _dm(user_id: int, text: str, buttons=None):
         reply_markup = None

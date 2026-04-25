@@ -318,6 +318,15 @@ class GameEngine:
     async def close_room(self, *, room_id: str, reason: str) -> None:
         from imposter import db as _db
 
+        # Stop any timer that would advance an active phase. Without this,
+        # a host /endgame mid-round still produces reveals/votes/finals
+        # from already-scheduled tasks.
+        self._cancel_timer(room_id=room_id)
+        # Abandon the active game (if any) so phase-transition methods that
+        # do check game.status will short-circuit and not re-open the room.
+        active = await _db.get_active_game_for_room(self.conn, room_id)
+        if active is not None:
+            await _db.set_game_status(self.conn, active.id, "abandoned", self._now())
         await _db.set_room_status(self.conn, room_id, "closed")
         await self.emit(BroadcastRoomClosed(
             room_id=room_id,
@@ -474,6 +483,13 @@ class GameEngine:
             await self._end_discussion(game_id=game_id)
         elif phase is Phase.VOTING:
             await self._close_voting(game_id=game_id)
+        elif phase is Phase.REVEAL:
+            # REVEAL is normally transient — set briefly inside _reveal_round
+            # before flipping to DISCUSSING. If a crash caught the game between
+            # those two writes, resume_in_progress_games lands us here.
+            # Re-emit the discussion-open event and schedule the discussion
+            # timer so the game can advance.
+            await self._enter_discussion(game_id=game_id, round_number=g.current_round)
         else:
             pass  # Other phases don't use this timer.
 
@@ -640,10 +656,20 @@ class GameEngine:
         ))
 
         # Move to DISCUSSING immediately.
-        now2 = self._now()
+        await self._enter_discussion(game_id=game_id, round_number=round_number)
+
+    async def _enter_discussion(self, *, game_id: int, round_number: int) -> None:
+        """Transition into DISCUSSING for round_number. Idempotent — also
+        used by crash recovery when a game restarts mid-REVEAL."""
+        from imposter import db as _db
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            return
+        now = self._now()
         await _db.update_game_phase(
             self.conn, game_id=game_id, phase=Phase.DISCUSSING.value,
-            round_number=round_number, phase_started_at=now2,
+            round_number=round_number, phase_started_at=now,
         )
         await self.emit(BroadcastDiscussionOpen(
             room_id=g.room_id,
@@ -758,7 +784,14 @@ class GameEngine:
         from imposter import db as _db
         from imposter import scoring as _scoring
 
-        self._cancel_timer(room_id=(await _db.get_game(self.conn, game_id)).room_id)
+        # Bail if the game was abandoned (e.g. host closed the room while
+        # voting). Without this, a late vote that triggers _close_voting
+        # would re-open a closed room via set_room_status('open') below.
+        g_check = await _db.get_game(self.conn, game_id)
+        if g_check is None or g_check.status != "in_progress":
+            return
+
+        self._cancel_timer(room_id=g_check.room_id)
         settlement = await _scoring.settle_game(self.conn, game_id=game_id)
 
         g = await _db.get_game(self.conn, game_id)

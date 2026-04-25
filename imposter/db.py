@@ -264,11 +264,22 @@ async def insert_player(
     display_name: str,
     joined_at: int,
 ) -> None:
-    """Insert a player. Uses INSERT OR IGNORE — callers must check membership
-    before calling if they need to distinguish "new join" from "already in room"."""
+    """Insert a player or rejoin an existing one.
+
+    UPSERT semantics: if the (room_id, user_id) row already exists with
+    `left_at` set (e.g. they were marked left after the bot blocked them
+    or after a transient delivery failure that's since recovered), this
+    clears `left_at` and refreshes `joined_at`/`display_name`. That gives
+    callers a real rejoin path. The previous INSERT OR IGNORE silently
+    discarded such re-joins, leaving the player permanently absent.
+    """
     await conn.execute(
-        "INSERT OR IGNORE INTO player (room_id, user_id, display_name, joined_at)"
-        " VALUES (?, ?, ?, ?)",
+        "INSERT INTO player (room_id, user_id, display_name, joined_at, left_at)"
+        " VALUES (?, ?, ?, ?, NULL)"
+        " ON CONFLICT(room_id, user_id) DO UPDATE SET"
+        "   left_at = NULL,"
+        "   joined_at = excluded.joined_at,"
+        "   display_name = excluded.display_name",
         (room_id, user_id, display_name, joined_at),
     )
     await conn.commit()
