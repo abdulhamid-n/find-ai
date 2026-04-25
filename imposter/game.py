@@ -690,7 +690,9 @@ class GameEngine:
             style_corpus.setdefault(a.round_number, []).append(a.body)
 
         persona = self._persona_by_game.get(game_id, "You are a casual chatter.")
-        prompt = _ai.build_prompt(persona=persona, question=q, style_corpus=style_corpus)
+        prompt = _ai.build_prompt(
+            persona=persona, question=q, style_corpus=style_corpus, rng=self.rng,
+        )
 
         try:
             body = await _ai.with_retries(

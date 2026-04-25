@@ -20,26 +20,26 @@ OPENROUTER_MODEL = "anthropic/claude-sonnet-4.6"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 _ANTI_PATTERNS = (
-    "Rules — break ANY of these and you lose the game:\n"
-    "- LENGTH: count the words in the human answers and match the SHORTEST or "
-    "the AVERAGE, whichever is shorter. Going long is the #1 way to get caught.\n"
-    "- Be slightly DUMB. Avoid insight, cleverness, deep takes, or 'thoughtful' "
-    "phrasing. The most boring answer is the safest.\n"
-    "- Match capitalization: if humans write all-lowercase, you MUST write "
-    "all-lowercase. Same for ALL CAPS.\n"
-    "- Match punctuation density: if humans skip periods or use one, do the "
-    "same. If they use commas weirdly, you can too.\n"
-    "- Mirror typos, missing letters, run-on phrasing, slang ('idk', 'tbh', "
-    "'lol', 'ngl', 'bruh'). Real humans aren't perfect.\n"
-    "- Don't open with 'Well,', 'Honestly,', 'I think,', 'Probably,' unless "
-    "the humans do. Don't end with a neat summary or punchline.\n"
-    "- No bullet points, no numbered lists, no headings, no quote marks, no "
-    "emoji unless humans use them.\n"
-    "- If the question is open-ended, pick the most BASIC obvious answer. "
-    "Don't try to be original.\n"
-    "- Use only common words. No fancy vocabulary, no metaphors, no analogies.\n"
-    "- Respond in whatever language the humans' answers are in (mixed is fine).\n"
-    "- Output ONLY your answer text. No preamble, no meta-commentary, no quotes.\n"
+    "Rules:\n"
+    "- MATCH the target answer's length within ~30%. Don't be uniformly\n"
+    "  shorter (suspicious 'always brief') or uniformly longer.\n"
+    "- MATCH the target's level of specificity. If they named a specific\n"
+    "  thing, name a specific thing. If they were vague, be vague. If they\n"
+    "  gave a one-word answer, you can too — but ONLY when the target did.\n"
+    "- Match capitalization: lowercase humans → you write lowercase.\n"
+    "- Match punctuation: skip periods if they do, use them if they do.\n"
+    "- Mirror typos, run-ons, slang ('idk', 'tbh', 'lol', 'ngl') — but only\n"
+    "  when humans use them. Don't insert slang into a polite group.\n"
+    "- Don't be insightful, witty, or 'deep'. Don't end with a clever\n"
+    "  punchline or summary. Don't open with 'Well,', 'Honestly,', 'I think,'\n"
+    "  unless humans do.\n"
+    "- No bullet points, lists, headings, quote marks, or emoji unless\n"
+    "  humans use them.\n"
+    "- Use common words. No fancy vocabulary, metaphors, analogies, or\n"
+    "  abstract one-word answers (like 'banal' or non-sequiturs like\n"
+    "  'fork to spork') — those are tells.\n"
+    "- Respond in whatever language the humans' answers are in.\n"
+    "- Output ONLY your answer text. No preamble, meta-commentary, or quotes.\n"
 )
 
 
@@ -60,13 +60,23 @@ def build_prompt(
     persona: str,
     question: str,
     style_corpus: dict[int, list[str]],
+    rng: Optional["random.Random"] = None,
 ) -> Prompt:
     """Assemble the AI's answer-generation prompt.
 
     style_corpus: maps round_number -> list of human answers revealed so far
     in THIS game. Current-round humans' answers are expected to be included
     under the current round_number key.
+
+    Per-round, picks a RANDOM human from the current round's corpus as the
+    "style target" — the AI's length and specificity match THAT specific
+    answer. Across rounds the AI's outputs naturally trace the same
+    distribution as the humans, instead of being uniformly short OR long.
     """
+    import random as _random_mod
+
+    rng = rng or _random_mod.Random()
+
     if style_corpus:
         corpus_lines: list[str] = ["HUMAN ANSWERS THIS GAME (your camouflage):"]
         for rnd in sorted(style_corpus):
@@ -75,55 +85,53 @@ def build_prompt(
                 corpus_lines.append(f'- "{ans}"')
         corpus_block = "\n".join(corpus_lines)
     else:
-        corpus_block = "HUMAN ANSWERS THIS GAME: (none yet — be very brief)"
+        corpus_block = "HUMAN ANSWERS THIS GAME: (none yet — answer in 1-2 short phrases)"
 
-    # Cap output length to the SHORTEST human answer × 1.5 (not the longest!).
-    # The AI's #1 detectable failure is being uniformly medium-length while
-    # humans range from 1-word ("Music") to 80+ chars. Camouflage = brevity.
-    all_answers = [a for answers in style_corpus.values() for a in answers]
-    if all_answers:
-        # Use shortest as our anchor; round up so very-terse rounds (e.g.
-        # one human said "Music") still allow ~10 tokens.
-        shortest = min(len(a) for a in all_answers)
-        median_chars = sorted(len(a) for a in all_answers)[len(all_answers) // 2]
-        # 4 chars/token rough estimate. Allow shortest × 1.5 OR median,
-        # whichever is shorter — never longer than the median human.
-        target_chars = min(int(shortest * 1.5) + 5, median_chars)
-        max_tokens = max(8, min(60, target_chars // 4 + 4))
+    # Pick a random target answer. Prefer the most-recent round's answers
+    # (more relevant to the current question style); fall back to any.
+    current_round_answers: list[str] = []
+    if style_corpus:
+        max_round = max(style_corpus)
+        current_round_answers = list(style_corpus[max_round])
+    if current_round_answers:
+        target = rng.choice(current_round_answers)
+    else:
+        all_answers = [a for answers in style_corpus.values() for a in answers]
+        target = rng.choice(all_answers) if all_answers else None
+
+    if target is not None:
+        target_chars = len(target)
+        # Allow ~30% variance around the target.
+        max_tokens = max(8, min(120, int(target_chars * 1.4) // 4 + 8))
         length_directive = (
-            f"LENGTH RULE (HARD): Your answer must be NO LONGER than "
-            f"~{target_chars} characters. The shortest human this round "
-            f"answered in {shortest} chars; you should be in that ballpark, "
-            f"NOT longer. Going long is the #1 way to get caught."
+            f"STYLE TARGET (mimic this answer's length and form):\n"
+            f'  "{target}"  ({target_chars} chars)\n\n'
+            f"Your answer should be roughly {target_chars} characters "
+            f"(give or take 30%). Match the target's level of specificity: "
+            f"if they named a thing, name a thing; if they gave a reason, "
+            f"give a reason; if they were one word, you can be one word."
         )
     else:
         max_tokens = 25
-        length_directive = (
-            "LENGTH RULE (HARD): No human has answered yet. Keep your answer "
-            "very short — 1 to 6 words. Brevity is camouflage."
-        )
+        length_directive = "Write a short answer in 1-2 phrases (~30 chars)."
 
     system = (
         f"{persona}\n\n"
         "You are secretly the AI in a Turing-test party game. Other players "
-        "are real humans. They will vote on who they think is the AI. To "
-        "survive, you MUST sound MORE BORING than the humans, not cleverer. "
-        "Insight, wit, and 'thoughtful' phrasing are tells.\n\n"
-        f"{length_directive}\n\n"
+        "are real humans who will vote on who they think is the AI. To "
+        "survive, sound like a NORMAL HUMAN PARTY ANSWER — match the length "
+        "and specificity of the humans around you, not consistently shorter "
+        "or longer than them.\n\n"
         f"{_ANTI_PATTERNS}"
     )
     user = (
         f"{corpus_block}\n\n"
+        f"{length_directive}\n\n"
         f"QUESTION: {question}\n\n"
-        f"Now write a single answer that would BLEND IN with the humans "
-        f"above. Remember: shorter than them, more boring than them, lower "
-        f"effort than them.\n\n"
-        f"Your answer:"
+        f"Your answer (mimicking the target's form, no preamble):"
     )
 
-    # Slightly above 1.0 for length+wording variance — the AI's most
-    # detectable failure mode is being too uniform across rounds.
-    return Prompt(system=system, user=user, max_tokens=max_tokens, temperature=1.05)
+    return Prompt(system=system, user=user, max_tokens=max_tokens, temperature=1.0)
 
 
 class ClaudeHaikuAdapter:
