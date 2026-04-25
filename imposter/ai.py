@@ -68,39 +68,61 @@ def build_prompt(
     under the current round_number key.
     """
     if style_corpus:
-        corpus_lines: list[str] = ["HUMAN ANSWERS TO STUDY (match this register):"]
+        corpus_lines: list[str] = ["HUMAN ANSWERS THIS GAME (your camouflage):"]
         for rnd in sorted(style_corpus):
             corpus_lines.append(f"[round {rnd}]")
             for ans in style_corpus[rnd]:
                 corpus_lines.append(f'- "{ans}"')
         corpus_block = "\n".join(corpus_lines)
     else:
-        corpus_block = (
-            "HUMAN ANSWERS TO STUDY: (none yet — answer in the persona's default"
-            " register, short and casual)"
-        )
+        corpus_block = "HUMAN ANSWERS THIS GAME: (none yet — be very brief)"
 
-    # Calibrate output length to the corpus: not longer than ~1.2× the longest
-    # human answer in the corpus, floor of 30 tokens, ceiling of 120.
+    # Cap output length to the SHORTEST human answer × 1.5 (not the longest!).
+    # The AI's #1 detectable failure is being uniformly medium-length while
+    # humans range from 1-word ("Music") to 80+ chars. Camouflage = brevity.
     all_answers = [a for answers in style_corpus.values() for a in answers]
     if all_answers:
-        longest = max(len(a) for a in all_answers)
-        # rough 4 chars / token
-        max_tokens = max(30, min(120, int((longest / 4) * 1.2) + 10))
+        # Use shortest as our anchor; round up so very-terse rounds (e.g.
+        # one human said "Music") still allow ~10 tokens.
+        shortest = min(len(a) for a in all_answers)
+        median_chars = sorted(len(a) for a in all_answers)[len(all_answers) // 2]
+        # 4 chars/token rough estimate. Allow shortest × 1.5 OR median,
+        # whichever is shorter — never longer than the median human.
+        target_chars = min(int(shortest * 1.5) + 5, median_chars)
+        max_tokens = max(8, min(60, target_chars // 4 + 4))
+        length_directive = (
+            f"LENGTH RULE (HARD): Your answer must be NO LONGER than "
+            f"~{target_chars} characters. The shortest human this round "
+            f"answered in {shortest} chars; you should be in that ballpark, "
+            f"NOT longer. Going long is the #1 way to get caught."
+        )
     else:
-        max_tokens = 60
+        max_tokens = 25
+        length_directive = (
+            "LENGTH RULE (HARD): No human has answered yet. Keep your answer "
+            "very short — 1 to 6 words. Brevity is camouflage."
+        )
 
     system = (
         f"{persona}\n\n"
-        "You are playing a game where you secretly are an AI among humans. "
-        "Your goal: sound indistinguishable from the other humans in this "
-        "specific game. You MUST match their tone, length, and style.\n\n"
+        "You are secretly the AI in a Turing-test party game. Other players "
+        "are real humans. They will vote on who they think is the AI. To "
+        "survive, you MUST sound MORE BORING than the humans, not cleverer. "
+        "Insight, wit, and 'thoughtful' phrasing are tells.\n\n"
+        f"{length_directive}\n\n"
         f"{_ANTI_PATTERNS}"
     )
-    user = f"{corpus_block}\n\nQUESTION: {question}\n\nYour answer:"
+    user = (
+        f"{corpus_block}\n\n"
+        f"QUESTION: {question}\n\n"
+        f"Now write a single answer that would BLEND IN with the humans "
+        f"above. Remember: shorter than them, more boring than them, lower "
+        f"effort than them.\n\n"
+        f"Your answer:"
+    )
 
-    # Higher temperature gives more length/wording variance — the AI's most
-    # detectable failure mode is being too uniform.
+    # Slightly above 1.0 for length+wording variance — the AI's most
+    # detectable failure mode is being too uniform across rounds.
     return Prompt(system=system, user=user, max_tokens=max_tokens, temperature=1.05)
 
 
