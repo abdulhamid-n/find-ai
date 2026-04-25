@@ -44,12 +44,14 @@ class AskPlayer:
 class BroadcastLobby:
     """Announce lobby state (join/leave/start) to every participant.
 
-    `buttons`, when set, is rendered as an inline keyboard attached to the
-    message — used for the lobby action menu (Start game, End room).
+    `buttons` (flat list, one button per row) for simple cases.
+    `button_rows` (list of rows of buttons) when you need multi-button rows
+    — e.g. the rounds-picker row. If both are set, button_rows wins.
     """
     room_id: str
     text: str
     buttons: Optional[list[tuple[str, str]]] = None
+    button_rows: Optional[list[list[tuple[str, str]]]] = None
 
 
 @dataclass(frozen=True)
@@ -271,16 +273,29 @@ class GameEngine:
             joined_at=now,
         )
         room = await _db.get_room(self.conn, room_id)
+        # Build the lobby card that ships with the room. Rounds picker is
+        # included so the host can adjust before /start_game without needing
+        # to dig through /start.
+        round_presets = (3, 5, 7, 10)
+        rounds_row = [
+            (
+                f"{'✅ ' if r == room.rounds_per_game else ''}{r} rd",
+                f"lobby:rounds:{room_id}:{r}",
+            )
+            for r in round_presets
+        ]
         await self.emit(BroadcastLobby(
             room_id=room_id,
             text=(
                 f"Room created. Share this link to invite players:\n"
                 f"t.me/YOUR_BOT?start={invite_token}\n\n"
-                f"Minimum {self.config.min_players} players. Tap Start when ready."
+                f"Minimum {self.config.min_players} players. "
+                f"Rounds: {room.rounds_per_game} (host can change with the buttons)."
             ),
-            buttons=[
-                ("▶️ Start game", f"lobby:start:{room_id}"),
-                ("✖️ End room", f"lobby:end:{room_id}"),
+            button_rows=[
+                [("▶️ Start game", f"lobby:start:{room_id}")],
+                rounds_row,
+                [("✖️ End room", f"lobby:end:{room_id}")],
             ],
         ))
         return room

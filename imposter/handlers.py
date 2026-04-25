@@ -297,7 +297,7 @@ async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
         # Rounds picker — checkmark on the active option.
         picker_row = [
             InlineKeyboardButton(
-                f"{'✅ ' if r == room.rounds_per_game else ''}{r}",
+                f"{'✅ ' if r == room.rounds_per_game else ''}{r} rd",
                 callback_data=f"lobby:rounds:{room_id}:{r}",
             )
             for r in _ROUND_PRESETS
@@ -589,15 +589,24 @@ def build_event_sink(application: Application, settings: Settings):
 
     bot = application.bot
 
-    def _kb(buttons) -> "InlineKeyboardMarkup | None":
-        if not buttons:
-            return None
-        return InlineKeyboardMarkup(
-            [[InlineKeyboardButton(label, callback_data=cb)] for label, cb in buttons]
-        )
+    def _kb(buttons=None, button_rows=None) -> "InlineKeyboardMarkup | None":
+        """Render either a flat button list (each on its own row) OR a
+        pre-grouped list of rows. button_rows wins when both are set."""
+        if button_rows:
+            rows = [
+                [InlineKeyboardButton(label, callback_data=cb) for label, cb in row]
+                for row in button_rows
+            ]
+            return InlineKeyboardMarkup(rows)
+        if buttons:
+            return InlineKeyboardMarkup(
+                [[InlineKeyboardButton(label, callback_data=cb)] for label, cb in buttons]
+            )
+        return None
 
     async def _broadcast(
-        room_id: str, text: str, buttons=None, exclude_user_id: int | None = None,
+        room_id: str, text: str, buttons=None, button_rows=None,
+        exclude_user_id: int | None = None,
     ) -> None:
         """Send `text` to the right surface for the room (group chat or each player in DM).
 
@@ -612,7 +621,7 @@ def build_event_sink(application: Application, settings: Settings):
         room = await _db.get_room(conn, room_id)
         if room is None:
             return
-        markup = _kb(buttons)
+        markup = _kb(buttons=buttons, button_rows=button_rows)
         if room.mode == "group" and room.group_chat_id is not None:
             try:
                 await bot.send_message(
@@ -771,7 +780,10 @@ def build_event_sink(application: Application, settings: Settings):
                     ))
             elif isinstance(ev, _game.BroadcastLobby):
                 text = await _format_link_in_text(ev.text)
-                await _broadcast(ev.room_id, text, buttons=ev.buttons)
+                await _broadcast(
+                    ev.room_id, text,
+                    buttons=ev.buttons, button_rows=ev.button_rows,
+                )
             elif isinstance(ev, _game.BroadcastReveal):
                 lines = [f"Round {ev.round_number} answers:", ""]
                 for name, body in ev.answers:
