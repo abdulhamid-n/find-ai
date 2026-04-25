@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS room (
     status TEXT NOT NULL DEFAULT 'open'
         CHECK (status IN ('open','playing','closed')),
     rounds_per_game INTEGER NOT NULL DEFAULT 3,
+    theme TEXT NOT NULL DEFAULT 'light',
     created_at INTEGER NOT NULL,
     last_activity_at INTEGER NOT NULL
 );
@@ -114,6 +115,7 @@ class Room:
     invite_token: str
     status: str
     rounds_per_game: int
+    theme: str
     created_at: int
     last_activity_at: int
 
@@ -217,6 +219,10 @@ async def _migrate_per_round_voting(conn: aiosqlite.Connection) -> None:
         await conn.execute(
             "ALTER TABLE room ADD COLUMN rounds_per_game INTEGER NOT NULL DEFAULT 3"
         )
+    if "theme" not in room_cols:
+        await conn.execute(
+            "ALTER TABLE room ADD COLUMN theme TEXT NOT NULL DEFAULT 'light'"
+        )
 
     game_cols = await _columns("game")
     if "rounds_per_game" not in game_cols:
@@ -273,6 +279,7 @@ def _row_to_room(row) -> Optional[Room]:
         invite_token=row["invite_token"],
         status=row["status"],
         rounds_per_game=row["rounds_per_game"],
+        theme=row["theme"],
         created_at=row["created_at"],
         last_activity_at=row["last_activity_at"],
     )
@@ -283,6 +290,15 @@ async def set_room_rounds(
 ) -> None:
     await conn.execute(
         "UPDATE room SET rounds_per_game = ? WHERE id = ?", (rounds, room_id),
+    )
+    await conn.commit()
+
+
+async def set_room_theme(
+    conn: aiosqlite.Connection, room_id: str, theme: str
+) -> None:
+    await conn.execute(
+        "UPDATE room SET theme = ? WHERE id = ?", (theme, room_id),
     )
     await conn.commit()
 

@@ -276,33 +276,42 @@ _ROUND_PRESETS = (3, 5, 7, 10)
 async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
     """Build (text, InlineKeyboardMarkup) describing the user's current room.
 
-    Includes the invite link, current round count, and host-only Start/End
-    + rounds-picker buttons. Non-hosts see Leave instead.
+    Includes the invite link, current round count, theme, and host-only
+    Start/End + rounds-picker + theme-picker. Non-hosts see Leave instead.
     """
     from imposter import db as _db
+    from imposter.content import questions as _questions
 
     room = await _db.get_room(eng.conn, room_id)
     players = await _db.get_players(eng.conn, room_id)
     n = len(players)
     is_host = room.host_user_id == viewer_user_id
+    themes = _questions.load_themes()
+    theme_name = themes.get(room.theme, themes[_questions.DEFAULT_THEME])["name"]
     text = (
         f"You're in room {room.id} ({n}/{eng.config.min_players}+ players).\n"
-        f"Rounds per game: {room.rounds_per_game}\n\n"
+        f"Rounds per game: {room.rounds_per_game}\n"
+        f"Theme: {theme_name}\n\n"
         f"Invite link:\nt.me/{settings.bot_username}?start={room.invite_token}\n\n"
         f"{'Tap Start when ready.' if is_host else 'Waiting for the host to start the game.'}"
     )
     rows = []
     if is_host:
         rows.append([InlineKeyboardButton("▶️ Start game", callback_data=f"lobby:start:{room_id}")])
-        # Rounds picker — checkmark on the active option.
-        picker_row = [
+        rows.append([
             InlineKeyboardButton(
                 f"{'✅ ' if r == room.rounds_per_game else ''}{r} rd",
                 callback_data=f"lobby:rounds:{room_id}:{r}",
             )
             for r in _ROUND_PRESETS
-        ]
-        rows.append(picker_row)
+        ])
+        rows.append([
+            InlineKeyboardButton(
+                f"{'✅ ' if tid == room.theme else ''}{t['name']}",
+                callback_data=f"lobby:theme:{room_id}:{tid}",
+            )
+            for tid, t in themes.items()
+        ])
         rows.append([InlineKeyboardButton("✖️ End room", callback_data=f"lobby:end:{room_id}")])
     else:
         rows.append([InlineKeyboardButton("✖️ Leave room", callback_data=f"lobby:leave:{room_id}")])
@@ -444,6 +453,30 @@ async def lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     room = await _db.get_room(eng.conn, room_id)
     if room is None:
         await q.answer("Room no longer exists.", show_alert=True)
+        return
+
+    # Theme-picker: host-only, only meaningful while room is open.
+    if action == "theme":
+        from imposter.content import questions as _questions
+
+        if not rest:
+            await q.answer()
+            return
+        if room.host_user_id != user_id:
+            await q.answer("Only the host can change the theme.", show_alert=True)
+            return
+        if room.status != "open":
+            await q.answer("Game already started.", show_alert=True)
+            return
+        new_theme = rest[0]
+        themes = _questions.load_themes()
+        if new_theme not in themes:
+            await q.answer("Unknown theme.", show_alert=True)
+            return
+        await _db.set_room_theme(eng.conn, room_id, new_theme)
+        text, kb = await _build_lobby_card(eng, settings, room_id, user_id)
+        await _edit_text_or_caption(q, text=text, reply_markup=kb)
+        await q.answer(f"Theme: {themes[new_theme]['name']}.")
         return
 
     # Rounds-picker: host-only, only meaningful while room is open.

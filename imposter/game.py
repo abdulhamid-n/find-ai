@@ -273,9 +273,10 @@ class GameEngine:
             joined_at=now,
         )
         room = await _db.get_room(self.conn, room_id)
-        # Build the lobby card that ships with the room. Rounds picker is
-        # included so the host can adjust before /start_game without needing
-        # to dig through /start.
+        # Build the lobby card that ships with the room. Rounds + theme
+        # pickers are included so the host can adjust before /start_game.
+        from imposter.content import questions as _questions
+
         round_presets = (3, 5, 7, 10)
         rounds_row = [
             (
@@ -284,17 +285,27 @@ class GameEngine:
             )
             for r in round_presets
         ]
+        themes = _questions.load_themes()
+        theme_row = [
+            (
+                f"{'✅ ' if tid == room.theme else ''}{t['name']}",
+                f"lobby:theme:{room_id}:{tid}",
+            )
+            for tid, t in themes.items()
+        ]
+        active_theme_name = themes.get(room.theme, themes[_questions.DEFAULT_THEME])["name"]
         await self.emit(BroadcastLobby(
             room_id=room_id,
             text=(
                 f"Room created. Share this link to invite players:\n"
                 f"t.me/YOUR_BOT?start={invite_token}\n\n"
                 f"Minimum {self.config.min_players} players. "
-                f"Rounds: {room.rounds_per_game} (host can change with the buttons)."
+                f"Rounds: {room.rounds_per_game}. Theme: {active_theme_name}."
             ),
             button_rows=[
                 [("▶️ Start game", f"lobby:start:{room_id}")],
                 rounds_row,
+                theme_row,
                 [("✖️ End room", f"lobby:end:{room_id}")],
             ],
         ))
@@ -449,10 +460,10 @@ class GameEngine:
         # Pull rounds_per_game from the room (configurable per-room before
         # /start_game) and clamp to a sane bound.
         rounds = max(1, min(20, room.rounds_per_game))
-        # Exclude questions used in the recent games of THIS room so back-to-
-        # back games don't repeat. Fall back to the full bank if the room
-        # has burned through it.
-        bank = _questions.load_default()
+        # Pull questions from the room's chosen theme. Exclude questions used
+        # in the recent games of THIS room so back-to-back games don't repeat.
+        # Fall back to the full theme if the room has burned through it.
+        bank = _questions.theme_questions(room.theme)
         recently_used = await _db.get_questions_used_in_room(
             self.conn, room_id, last_n_games=8,
         )
@@ -461,7 +472,6 @@ class GameEngine:
                 bank, rounds, exclude=recently_used, rng=self.rng,
             )
         except ValueError:
-            # Recent-games window has consumed the bank. Allow repeats.
             qs = _questions.pick(bank, rounds, exclude=[], rng=self.rng)
 
         await _db.set_room_status(self.conn, room_id, "playing")
