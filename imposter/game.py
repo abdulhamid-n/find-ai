@@ -90,6 +90,7 @@ class BroadcastFinal:
 class BroadcastRoomClosed:
     room_id: str
     text: str
+    buttons: Optional[list[tuple[str, str]]] = None
 
 
 @dataclass(frozen=True)
@@ -316,7 +317,14 @@ class GameEngine:
         from imposter import db as _db
 
         await _db.set_room_status(self.conn, room_id, "closed")
-        await self.emit(BroadcastRoomClosed(room_id=room_id, text=reason))
+        await self.emit(BroadcastRoomClosed(
+            room_id=room_id,
+            text=reason,
+            buttons=[
+                ("🎮 New Game", "menu:newgame"),
+                ("📖 How to Play", "menu:tutorial:0"),
+            ],
+        ))
 
     async def begin_game(self, *, room_id: str, requester_user_id: int):
         from imposter import db as _db

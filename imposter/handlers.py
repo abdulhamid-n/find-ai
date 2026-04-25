@@ -576,7 +576,9 @@ def build_event_sink(application: Application, settings: Settings):
                 ]
                 await _broadcast(ev.room_id, "\n".join(lines), buttons=ev.buttons)
             elif isinstance(ev, _game.BroadcastRoomClosed):
-                await _broadcast(ev.room_id, f"Room closed. {ev.text}")
+                await _broadcast(
+                    ev.room_id, f"Room closed. {ev.text}", buttons=ev.buttons
+                )
             elif isinstance(ev, _game.AbortGame):
                 await _broadcast(ev.room_id, f"Game aborted: {ev.reason}")
         except Exception:  # noqa: BLE001
