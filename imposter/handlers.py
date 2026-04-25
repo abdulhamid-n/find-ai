@@ -530,24 +530,117 @@ def build_event_sink(application: Application, settings: Settings):
                     now = int(__import__("time").time())
                     await _db.mark_player_left(conn, room_id, p.user_id, now)
 
-    async def _dm(user_id: int, text: str, buttons=None) -> None:
+    async def _dm(user_id: int, text: str, buttons=None):
         reply_markup = None
         if buttons:
             reply_markup = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(label, callback_data=cb)] for label, cb in buttons]
             )
         try:
-            await bot.send_message(chat_id=user_id, text=text, reply_markup=reply_markup)
+            return await bot.send_message(
+                chat_id=user_id, text=text, reply_markup=reply_markup
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("DM to %d failed: %r", user_id, exc)
+            return None
+
+    async def _countdown_dm(
+        *, user_id: int, message_id: int, base_text: str,
+        expected_phase: str, total_s: int,
+        reply_markup=None,
+    ) -> None:
+        """Edit `message_id` every 5s with the remaining seconds for the
+        current phase. Exits cleanly when the phase changes, the game ends,
+        or the user has already submitted.
+        """
+        import asyncio
+        import time
+        from imposter import db as _db
+
+        conn = application.bot_data["conn"]
+        engine = application.bot_data["engine"]
+
+        prev_remaining = -1
+        while True:
+            await asyncio.sleep(5)
+            try:
+                # Find user's active game.
+                room_id = await _db.find_open_room_for_user(conn, user_id)
+                if room_id is None:
+                    return
+                game = await _db.get_active_game_for_room(conn, room_id)
+                if game is None or game.current_phase != expected_phase:
+                    return
+                # Has user already submitted (answer or vote)?
+                slots = await _db.get_slots(conn, game.id)
+                mine = next((s for s in slots if s.user_id == user_id), None)
+                if mine is None or mine.kicked:
+                    return
+                if expected_phase == _game.Phase.ANSWERING.value:
+                    answers = await _db.get_answers_for_round(
+                        conn, game.id, game.current_round
+                    )
+                    if any(a.slot_index == mine.slot_index for a in answers):
+                        return
+                elif expected_phase == _game.Phase.VOTING.value:
+                    votes = await _db.get_votes_for_game(conn, game.id)
+                    if any(v.voter_user_id == user_id for v in votes):
+                        return
+
+                elapsed = int(time.time()) - game.phase_started_at
+                remaining = max(0, total_s - elapsed)
+                if remaining == 0 or remaining == prev_remaining:
+                    if remaining == 0:
+                        return
+                    continue
+                prev_remaining = remaining
+
+                new_text = f"{base_text}\n\n⏱️ {remaining}s left"
+                try:
+                    await bot.edit_message_text(
+                        chat_id=user_id,
+                        message_id=message_id,
+                        text=new_text,
+                        reply_markup=reply_markup,
+                    )
+                except Exception as exc:  # noqa: BLE001 — message-not-modified, etc
+                    log.debug("countdown edit (uid=%d) skipped: %r", user_id, exc)
+                    # Don't bail — Telegram returns 400 for "message not modified"
+                    # or transient errors; keep ticking.
+            except Exception as exc:  # noqa: BLE001
+                log.warning("countdown loop error (uid=%d): %r", user_id, exc)
+                return
 
     async def _format_link_in_text(text: str) -> str:
         return text.replace("YOUR_BOT", settings.bot_username)
 
     async def sink(ev) -> None:
+        import asyncio
+        from imposter import db as _db
+
         try:
             if isinstance(ev, _game.AskPlayer):
-                await _dm(ev.user_id, ev.text, buttons=ev.buttons)
+                msg = await _dm(ev.user_id, ev.text, buttons=ev.buttons)
+                # Spawn live countdown for answer/vote prompts. Voting prompts
+                # carry buttons; answer prompts don't.
+                if msg is not None:
+                    engine = application.bot_data["engine"]
+                    expected_phase = (
+                        _game.Phase.VOTING.value if ev.buttons
+                        else _game.Phase.ANSWERING.value
+                    )
+                    total_s = (
+                        engine.config.vote_window_s if ev.buttons
+                        else engine.config.answer_window_s
+                    )
+                    asyncio.create_task(_countdown_dm(
+                        user_id=ev.user_id,
+                        message_id=msg.message_id,
+                        base_text=ev.text,
+                        expected_phase=expected_phase,
+                        total_s=total_s,
+                        reply_markup=msg.reply_markup,
+                    ))
             elif isinstance(ev, _game.BroadcastLobby):
                 text = await _format_link_in_text(ev.text)
                 await _broadcast(ev.room_id, text, buttons=ev.buttons)

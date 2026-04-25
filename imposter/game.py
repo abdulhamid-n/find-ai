@@ -280,7 +280,9 @@ class GameEngine:
         room = await _db.get_room_by_token(self.conn, invite_token)
         if room is None:
             raise UnknownRoom(invite_token)
-        if room.status == "closed":
+        if room.status != "open":
+            # Reject closed AND playing rooms — joining mid-game would
+            # add a player who has no slot.
             raise RoomNotOpen(room.id)
 
         # Idempotency: already joined?
@@ -409,7 +411,7 @@ class GameEngine:
                 user_id=s.user_id,
                 text=(
                     f"Round {round_number} — Question:\n\n{q}\n\n"
-                    f"Reply here with your answer. {self.config.answer_window_s}s."
+                    f"Reply here with your answer."
                 ),
             ))
 
@@ -546,6 +548,12 @@ class GameEngine:
         existing = await _db.get_answers_for_round(self.conn, game_id, rnd)
         if not any(a.is_ai for a in existing):
             await self._generate_ai_answer(game_id=game_id, round_number=rnd)
+
+        # AI generation may have aborted the game (LLM unavailable). Don't
+        # reveal answers in that case — the abort broadcast already went out.
+        g_after = await _db.get_game(self.conn, game_id)
+        if g_after is None or g_after.status != "in_progress":
+            return
 
         await self._reveal_round(game_id=game_id, round_number=rnd)
 
