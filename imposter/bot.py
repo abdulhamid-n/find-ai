@@ -66,7 +66,34 @@ async def build_application(settings: Settings):
     await engine.resume_in_progress_games()
     engine.start_idle_watchdog()
     handlers.register(application, engine=engine, settings=settings)
+    await _publish_command_menu(application)
     return application
+
+
+async def _publish_command_menu(application) -> None:
+    """Push the bot's command list to Telegram so the `/` autocomplete
+    suggests the available commands. Idempotent — safe to call on every
+    boot. Quiet on failure (network blips on startup shouldn't kill the bot)."""
+    from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats
+
+    private_cmds = [
+        BotCommand("newgame", "Create a new game room"),
+        BotCommand("start_game", "Start the game (host, 4+ players)"),
+        BotCommand("endgame", "End the current room (host only)"),
+        BotCommand("leaderboard", "Show this room's leaderboard"),
+    ]
+    # In a group, /start has no useful behaviour (no deep-link), so omit it.
+    group_cmds = list(private_cmds)
+    try:
+        await application.bot.set_my_commands(
+            private_cmds + [BotCommand("start", "Open the bot menu")],
+            scope=BotCommandScopeAllPrivateChats(),
+        )
+        await application.bot.set_my_commands(
+            group_cmds, scope=BotCommandScopeAllGroupChats(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("set_my_commands failed: %r", exc)
 
 
 def _load_dotenv_if_present() -> None:
