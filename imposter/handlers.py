@@ -205,7 +205,9 @@ async def dm_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         room = await _db.get_room(eng.conn, room_id)
         if room.mode == "solo":
             await eng.emit(_game.BroadcastDiscussionMessage(
-                room_id=room_id, text=f"Anonymous: {text}",
+                room_id=room_id,
+                text=f"Anonymous: {text}",
+                sender_user_id=user.id,
             ))
     else:
         # REVEAL, VOTING, FINAL_REVEAL, GAME_OVER — ignore free text.
@@ -268,11 +270,14 @@ def _tutorial_slide_path(idx: int) -> str:
 
 # ---------- Helpers ----------
 
+_ROUND_PRESETS = (3, 5, 7, 10)
+
+
 async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
     """Build (text, InlineKeyboardMarkup) describing the user's current room.
 
-    Includes the invite link so the user can re-share at any time. Buttons
-    show Start/End only for the host; non-hosts see "Waiting for host...".
+    Includes the invite link, current round count, and host-only Start/End
+    + rounds-picker buttons. Non-hosts see Leave instead.
     """
     from imposter import db as _db
 
@@ -281,13 +286,23 @@ async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
     n = len(players)
     is_host = room.host_user_id == viewer_user_id
     text = (
-        f"You're in room {room.id} ({n}/{eng.config.min_players}+ players).\n\n"
+        f"You're in room {room.id} ({n}/{eng.config.min_players}+ players).\n"
+        f"Rounds per game: {room.rounds_per_game}\n\n"
         f"Invite link:\nt.me/{settings.bot_username}?start={room.invite_token}\n\n"
         f"{'Tap Start when ready.' if is_host else 'Waiting for the host to start the game.'}"
     )
     rows = []
     if is_host:
         rows.append([InlineKeyboardButton("▶️ Start game", callback_data=f"lobby:start:{room_id}")])
+        # Rounds picker — checkmark on the active option.
+        picker_row = [
+            InlineKeyboardButton(
+                f"{'✅ ' if r == room.rounds_per_game else ''}{r}",
+                callback_data=f"lobby:rounds:{room_id}:{r}",
+            )
+            for r in _ROUND_PRESETS
+        ]
+        rows.append(picker_row)
         rows.append([InlineKeyboardButton("✖️ End room", callback_data=f"lobby:end:{room_id}")])
     else:
         rows.append([InlineKeyboardButton("✖️ Leave room", callback_data=f"lobby:leave:{room_id}")])
@@ -414,13 +429,16 @@ async def lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     from imposter import db as _db
 
     eng: _game.GameEngine = ctx.application.bot_data["engine"]
+    settings: Settings = ctx.application.bot_data["settings"]
     q = update.callback_query
     data = q.data or ""
     parts = data.split(":")
-    if len(parts) != 3:
+    # Accept lobby:start:<room>, lobby:end:<room>, lobby:leave:<room>,
+    # lobby:rounds:<room>:<n>
+    if len(parts) < 3:
         await q.answer()
         return
-    _, action, room_id = parts
+    _, action, room_id, *rest = parts
     user_id = q.from_user.id
 
     room = await _db.get_room(eng.conn, room_id)
@@ -428,7 +446,32 @@ async def lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await q.answer("Room no longer exists.", show_alert=True)
         return
 
-    # "leave" is the only non-host action; everything else requires host.
+    # Rounds-picker: host-only, only meaningful while room is open.
+    if action == "rounds":
+        if not rest:
+            await q.answer()
+            return
+        if room.host_user_id != user_id:
+            await q.answer("Only the host can change rounds.", show_alert=True)
+            return
+        if room.status != "open":
+            await q.answer("Game already started.", show_alert=True)
+            return
+        try:
+            new_rounds = int(rest[0])
+        except ValueError:
+            await q.answer()
+            return
+        if new_rounds not in _ROUND_PRESETS:
+            await q.answer("Pick from the presets.", show_alert=True)
+            return
+        await _db.set_room_rounds(eng.conn, room_id, new_rounds)
+        text, kb = await _build_lobby_card(eng, settings, room_id, user_id)
+        await _edit_text_or_caption(q, text=text, reply_markup=kb)
+        await q.answer(f"Rounds set to {new_rounds}.")
+        return
+
+    # "leave" is the only other non-host action; everything else requires host.
     if action == "leave":
         if room.host_user_id == user_id:
             await q.answer(
@@ -553,8 +596,15 @@ def build_event_sink(application: Application, settings: Settings):
             [[InlineKeyboardButton(label, callback_data=cb)] for label, cb in buttons]
         )
 
-    async def _broadcast(room_id: str, text: str, buttons=None) -> None:
-        """Send `text` to the right surface for the room (group chat or each player in DM)."""
+    async def _broadcast(
+        room_id: str, text: str, buttons=None, exclude_user_id: int | None = None,
+    ) -> None:
+        """Send `text` to the right surface for the room (group chat or each player in DM).
+
+        `exclude_user_id` skips that user when DM-broadcasting (used by the
+        anonymous discussion relay so authors don't see their own message
+        echo back to them).
+        """
         from imposter import db as _db
         from telegram.error import Forbidden
 
@@ -573,6 +623,8 @@ def build_event_sink(application: Application, settings: Settings):
         else:
             players = await _db.get_players(conn, room_id)
             for p in players:
+                if exclude_user_id is not None and p.user_id == exclude_user_id:
+                    continue
                 try:
                     await bot.send_message(
                         chat_id=p.user_id, text=text, reply_markup=markup
@@ -609,52 +661,71 @@ def build_event_sink(application: Application, settings: Settings):
         reply_markup=None,
     ) -> None:
         """Edit `message_id` every 5s with the remaining seconds for the
-        current phase. Exits cleanly when the phase changes, the game ends,
-        or the user has already submitted.
+        current phase. Exits cleanly when the phase changes or the game ends.
+
+        For ANSWERING: keeps ticking even after the user submits — they
+        still want to know how long until others are done. The base text
+        switches to a "got your answer" caption post-submission.
+
+        For VOTING: stops on submit (vote_callback already replaces the
+        message text and removes buttons, so a competing edit loop would
+        clobber that).
         """
         import asyncio
         import time
         from imposter import db as _db
 
         conn = application.bot_data["conn"]
-        engine = application.bot_data["engine"]
 
-        prev_remaining = -1
+        prev_text = None
         while True:
             await asyncio.sleep(5)
             try:
-                # Find user's active game.
                 room_id = await _db.find_open_room_for_user(conn, user_id)
                 if room_id is None:
                     return
                 game = await _db.get_active_game_for_room(conn, room_id)
                 if game is None or game.current_phase != expected_phase:
                     return
-                # Has user already submitted (answer or vote)?
                 slots = await _db.get_slots(conn, game.id)
                 mine = next((s for s in slots if s.user_id == user_id), None)
-                if mine is None or mine.kicked:
+                if mine is None:
                     return
+
+                user_submitted = False
                 if expected_phase == _game.Phase.ANSWERING.value:
                     answers = await _db.get_answers_for_round(
                         conn, game.id, game.current_round
                     )
-                    if any(a.slot_index == mine.slot_index for a in answers):
-                        return
+                    user_submitted = any(
+                        a.slot_index == mine.slot_index for a in answers
+                    )
+                    # Don't return — keep ticking. Just change the displayed text.
                 elif expected_phase == _game.Phase.VOTING.value:
-                    votes = await _db.get_votes_for_game(conn, game.id)
+                    votes = await _db.get_votes_for_round(
+                        conn, game.id, game.current_round
+                    )
                     if any(v.voter_user_id == user_id for v in votes):
+                        # Vote handler already updated the message; bow out.
                         return
 
                 elapsed = int(time.time()) - game.phase_started_at
                 remaining = max(0, total_s - elapsed)
-                if remaining == 0 or remaining == prev_remaining:
-                    if remaining == 0:
-                        return
-                    continue
-                prev_remaining = remaining
+                if remaining == 0:
+                    return
 
-                new_text = f"{base_text}\n\n⏱️ {remaining}s left"
+                if expected_phase == _game.Phase.ANSWERING.value and user_submitted:
+                    new_text = (
+                        f"✅ Got your answer.\n\n"
+                        f"⏱️ {remaining}s left for others to reply."
+                    )
+                else:
+                    new_text = f"{base_text}\n\n⏱️ {remaining}s left"
+
+                if new_text == prev_text:
+                    continue
+                prev_text = new_text
+
                 try:
                     await bot.edit_message_text(
                         chat_id=user_id,
@@ -664,8 +735,6 @@ def build_event_sink(application: Application, settings: Settings):
                     )
                 except Exception as exc:  # noqa: BLE001 — message-not-modified, etc
                     log.debug("countdown edit (uid=%d) skipped: %r", user_id, exc)
-                    # Don't bail — Telegram returns 400 for "message not modified"
-                    # or transient errors; keep ticking.
             except Exception as exc:  # noqa: BLE001
                 log.warning("countdown loop error (uid=%d): %r", user_id, exc)
                 return
@@ -715,7 +784,9 @@ def build_event_sink(application: Application, settings: Settings):
                     f"send to me gets rebroadcast anonymously.",
                 )
             elif isinstance(ev, _game.BroadcastDiscussionMessage):
-                await _broadcast(ev.room_id, ev.text)
+                await _broadcast(
+                    ev.room_id, ev.text, exclude_user_id=ev.sender_user_id,
+                )
             elif isinstance(ev, _game.BroadcastFinal):
                 lines = [
                     f"The AI was: {ev.ai_fake_name}",

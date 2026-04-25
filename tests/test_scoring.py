@@ -15,7 +15,8 @@ async def conn_with_room_and_game():
     for uid, name in ((1, "Host"), (2, "Ali"), (3, "Bo"), (4, "Zo")):
         await db.insert_player(conn, room_id="r1", user_id=uid, display_name=name, joined_at=now)
     game_id = await db.insert_game(
-        conn, room_id="r1", ai_slot=2, current_phase="voting", now=now,
+        conn, room_id="r1", ai_slot=2, current_phase="voting",
+        rounds_per_game=3, now=now,
     )
     await db.insert_slots(conn, game_id=game_id, slots=[
         (0, 1, "A"), (1, 2, "B"), (2, None, "C_AI"), (3, 3, "D"), (4, 4, "E"),
@@ -27,11 +28,11 @@ async def conn_with_room_and_game():
 async def test_settle_game_credits_correct_voters(conn_with_room_and_game):
     conn, game_id = conn_with_room_and_game
     # Users 1 and 3 vote for slot 2 (correct — that's the AI slot).
-    # Users 2 and 4 vote for slot 0 (wrong).
-    await db.insert_vote(conn, game_id=game_id, voter_user_id=1, target_slot=2, now=0, correct=True)
-    await db.insert_vote(conn, game_id=game_id, voter_user_id=2, target_slot=0, now=0, correct=False)
-    await db.insert_vote(conn, game_id=game_id, voter_user_id=3, target_slot=2, now=0, correct=True)
-    await db.insert_vote(conn, game_id=game_id, voter_user_id=4, target_slot=0, now=0, correct=False)
+    # Users 2 and 4 vote for slot 0 (wrong). Single-round game for the test.
+    await db.insert_vote(conn, game_id=game_id, voter_user_id=1, round_number=1, target_slot=2, now=0, correct=True)
+    await db.insert_vote(conn, game_id=game_id, voter_user_id=2, round_number=1, target_slot=0, now=0, correct=False)
+    await db.insert_vote(conn, game_id=game_id, voter_user_id=3, round_number=1, target_slot=2, now=0, correct=True)
+    await db.insert_vote(conn, game_id=game_id, voter_user_id=4, round_number=1, target_slot=0, now=0, correct=False)
     result = await scoring.settle_game(conn, game_id=game_id)
     assert result.ai_slot == 2
     assert {(v.voter_user_id, v.correct) for v in result.votes} == {

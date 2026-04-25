@@ -20,15 +20,26 @@ OPENROUTER_MODEL = "anthropic/claude-sonnet-4.6"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 _ANTI_PATTERNS = (
-    "Rules:\n"
-    "- Do NOT be the funniest, cleverest, or most polished answer. Blend to the middle.\n"
-    "- Do NOT over-explain. No bullet points, numbered lists, or structured formatting.\n"
-    "- Do NOT start with 'Well,', 'Honestly,', or any formal hedge unless others do.\n"
-    "- Do NOT finish with a neat summary sentence.\n"
-    "- If the humans' answers are short, yours must be short.\n"
-    "- If they use slang, typos, lowercase, mirror some of that. Don't overdo it.\n"
-    "- Respond in whatever language the humans' answers are in.\n"
-    "- Output ONLY your answer text. No preamble, no quotation marks.\n"
+    "Rules — break ANY of these and you lose the game:\n"
+    "- LENGTH: count the words in the human answers and match the SHORTEST or "
+    "the AVERAGE, whichever is shorter. Going long is the #1 way to get caught.\n"
+    "- Be slightly DUMB. Avoid insight, cleverness, deep takes, or 'thoughtful' "
+    "phrasing. The most boring answer is the safest.\n"
+    "- Match capitalization: if humans write all-lowercase, you MUST write "
+    "all-lowercase. Same for ALL CAPS.\n"
+    "- Match punctuation density: if humans skip periods or use one, do the "
+    "same. If they use commas weirdly, you can too.\n"
+    "- Mirror typos, missing letters, run-on phrasing, slang ('idk', 'tbh', "
+    "'lol', 'ngl', 'bruh'). Real humans aren't perfect.\n"
+    "- Don't open with 'Well,', 'Honestly,', 'I think,', 'Probably,' unless "
+    "the humans do. Don't end with a neat summary or punchline.\n"
+    "- No bullet points, no numbered lists, no headings, no quote marks, no "
+    "emoji unless humans use them.\n"
+    "- If the question is open-ended, pick the most BASIC obvious answer. "
+    "Don't try to be original.\n"
+    "- Use only common words. No fancy vocabulary, no metaphors, no analogies.\n"
+    "- Respond in whatever language the humans' answers are in (mixed is fine).\n"
+    "- Output ONLY your answer text. No preamble, no meta-commentary, no quotes.\n"
 )
 
 
@@ -88,7 +99,9 @@ def build_prompt(
     )
     user = f"{corpus_block}\n\nQUESTION: {question}\n\nYour answer:"
 
-    return Prompt(system=system, user=user, max_tokens=max_tokens, temperature=0.9)
+    # Higher temperature gives more length/wording variance — the AI's most
+    # detectable failure mode is being too uniform.
+    return Prompt(system=system, user=user, max_tokens=max_tokens, temperature=1.05)
 
 
 class ClaudeHaikuAdapter:

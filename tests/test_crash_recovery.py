@@ -31,7 +31,8 @@ async def test_resume_aborts_games_caught_in_stale_ai_generation():
     for uid in (1, 2, 3, 4):
         await db.insert_player(conn, room_id="r", user_id=uid, display_name=f"U{uid}", joined_at=now_past)
     game_id = await db.insert_game(
-        conn, room_id="r", ai_slot=0, current_phase="answering", now=now_past,
+        conn, room_id="r", ai_slot=0, current_phase="answering",
+        rounds_per_game=3, now=now_past,
     )
     await db.insert_slots(conn, game_id=game_id, slots=[
         (0, None, "AI"), (1, 1, "A"), (2, 2, "B"), (3, 3, "C"), (4, 4, "D"),
@@ -65,7 +66,8 @@ async def test_resume_reschedules_live_phase():
         await db.insert_player(conn, room_id="r2", user_id=uid, display_name=f"U{uid}", joined_at=now)
     # Game entered DISCUSSING 5 seconds ago; discussion is 45s, so 40s left.
     game_id = await db.insert_game(
-        conn, room_id="r2", ai_slot=0, current_phase="discussing", now=now - 5,
+        conn, room_id="r2", ai_slot=0, current_phase="discussing",
+        rounds_per_game=3, now=now - 5,
     )
     await db.insert_slots(conn, game_id=game_id, slots=[
         (0, None, "AI"), (1, 1, "A"), (2, 2, "B"), (3, 3, "C"), (4, 4, "D"),

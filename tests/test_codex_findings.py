@@ -105,7 +105,8 @@ async def test_resume_advances_game_stuck_in_reveal():
     # Seed a game persistently in REVEAL phase — simulates a crash between
     # _reveal_round emitting the reveal and writing DISCUSSING.
     game_id = await db.insert_game(
-        conn, room_id="rR", ai_slot=0, current_phase="reveal", now=now,
+        conn, room_id="rR", ai_slot=0, current_phase="reveal",
+        rounds_per_game=3, now=now,
     )
     await db.insert_slots(conn, game_id=game_id, slots=[
         (0, None, "AI"), (1, 1, "A"), (2, 2, "B"), (3, 3, "C"), (4, 4, "D"),

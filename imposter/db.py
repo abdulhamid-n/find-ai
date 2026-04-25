@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS room (
     invite_token TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL DEFAULT 'open'
         CHECK (status IN ('open','playing','closed')),
+    rounds_per_game INTEGER NOT NULL DEFAULT 3,
     created_at INTEGER NOT NULL,
     last_activity_at INTEGER NOT NULL
 );
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS game (
     ai_slot INTEGER NOT NULL,
     current_phase TEXT NOT NULL,
     current_round INTEGER NOT NULL DEFAULT 1,
+    rounds_per_game INTEGER NOT NULL DEFAULT 3,
     phase_started_at INTEGER NOT NULL,
     started_at INTEGER NOT NULL,
     completed_at INTEGER
@@ -52,7 +54,7 @@ CREATE TABLE IF NOT EXISTS slot (
 
 CREATE TABLE IF NOT EXISTS round (
     game_id INTEGER NOT NULL REFERENCES game(id),
-    round_number INTEGER NOT NULL CHECK (round_number BETWEEN 1 AND 3),
+    round_number INTEGER NOT NULL CHECK (round_number BETWEEN 1 AND 20),
     question TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     revealed_at INTEGER,
@@ -74,10 +76,11 @@ CREATE TABLE IF NOT EXISTS answer (
 CREATE TABLE IF NOT EXISTS vote (
     game_id INTEGER NOT NULL,
     voter_user_id INTEGER NOT NULL,
+    round_number INTEGER NOT NULL,
     target_slot INTEGER NOT NULL,
     cast_at INTEGER NOT NULL,
     correct INTEGER NOT NULL CHECK (correct IN (0,1)),
-    PRIMARY KEY (game_id, voter_user_id),
+    PRIMARY KEY (game_id, voter_user_id, round_number),
     FOREIGN KEY (game_id) REFERENCES game(id)
 );
 
@@ -110,6 +113,7 @@ class Room:
     group_chat_id: Optional[int]
     invite_token: str
     status: str
+    rounds_per_game: int
     created_at: int
     last_activity_at: int
 
@@ -131,6 +135,7 @@ class Game:
     ai_slot: int
     current_phase: str
     current_round: int
+    rounds_per_game: int
     phase_started_at: int
     started_at: int
     completed_at: Optional[int]
@@ -168,6 +173,7 @@ class Answer:
 class Vote:
     game_id: int
     voter_user_id: int
+    round_number: int
     target_slot: int
     cast_at: int
     correct: bool
@@ -191,7 +197,48 @@ async def connect(path: str) -> aiosqlite.Connection:
 
 async def init_schema(conn: aiosqlite.Connection) -> None:
     await conn.executescript(SCHEMA)
+    await _migrate_per_round_voting(conn)
     await conn.commit()
+
+
+async def _migrate_per_round_voting(conn: aiosqlite.Connection) -> None:
+    """Idempotent migration for the per-round voting + configurable rounds
+    schema change. Adds rounds_per_game to room/game and rebuilds vote
+    with a (game_id, voter_user_id, round_number) PK.
+
+    Beta-grade: drops + recreates the vote table on schema mismatch
+    (existing votes are dev test data, not production)."""
+    async def _columns(table: str) -> set[str]:
+        cur = await conn.execute(f"PRAGMA table_info({table})")
+        return {r[1] for r in await cur.fetchall()}
+
+    room_cols = await _columns("room")
+    if "rounds_per_game" not in room_cols:
+        await conn.execute(
+            "ALTER TABLE room ADD COLUMN rounds_per_game INTEGER NOT NULL DEFAULT 3"
+        )
+
+    game_cols = await _columns("game")
+    if "rounds_per_game" not in game_cols:
+        await conn.execute(
+            "ALTER TABLE game ADD COLUMN rounds_per_game INTEGER NOT NULL DEFAULT 3"
+        )
+
+    vote_cols = await _columns("vote")
+    if "round_number" not in vote_cols:
+        await conn.execute("DROP TABLE IF EXISTS vote")
+        await conn.executescript("""
+            CREATE TABLE vote (
+                game_id INTEGER NOT NULL,
+                voter_user_id INTEGER NOT NULL,
+                round_number INTEGER NOT NULL,
+                target_slot INTEGER NOT NULL,
+                cast_at INTEGER NOT NULL,
+                correct INTEGER NOT NULL CHECK (correct IN (0,1)),
+                PRIMARY KEY (game_id, voter_user_id, round_number),
+                FOREIGN KEY (game_id) REFERENCES game(id)
+            );
+        """)
 
 
 # ---------- Room ----------
@@ -225,9 +272,19 @@ def _row_to_room(row) -> Optional[Room]:
         group_chat_id=row["group_chat_id"],
         invite_token=row["invite_token"],
         status=row["status"],
+        rounds_per_game=row["rounds_per_game"],
         created_at=row["created_at"],
         last_activity_at=row["last_activity_at"],
     )
+
+
+async def set_room_rounds(
+    conn: aiosqlite.Connection, room_id: str, rounds: int
+) -> None:
+    await conn.execute(
+        "UPDATE room SET rounds_per_game = ? WHERE id = ?", (rounds, room_id),
+    )
+    await conn.commit()
 
 
 async def get_room(conn: aiosqlite.Connection, room_id: str) -> Optional[Room]:
@@ -348,13 +405,14 @@ async def insert_game(
     room_id: str,
     ai_slot: int,
     current_phase: str,
+    rounds_per_game: int,
     now: int,
 ) -> int:
     cur = await conn.execute(
         "INSERT INTO game (room_id, status, ai_slot, current_phase, current_round,"
-        " phase_started_at, started_at)"
-        " VALUES (?, 'in_progress', ?, ?, 1, ?, ?)",
-        (room_id, ai_slot, current_phase, now, now),
+        " rounds_per_game, phase_started_at, started_at)"
+        " VALUES (?, 'in_progress', ?, ?, 1, ?, ?, ?)",
+        (room_id, ai_slot, current_phase, rounds_per_game, now, now),
     )
     await conn.commit()
     return int(cur.lastrowid)
@@ -370,6 +428,7 @@ def _row_to_game(row) -> Optional[Game]:
         ai_slot=row["ai_slot"],
         current_phase=row["current_phase"],
         current_round=row["current_round"],
+        rounds_per_game=row["rounds_per_game"],
         phase_started_at=row["phase_started_at"],
         started_at=row["started_at"],
         completed_at=row["completed_at"],
@@ -559,31 +618,46 @@ async def insert_vote(
     *,
     game_id: int,
     voter_user_id: int,
+    round_number: int,
     target_slot: int,
     now: int,
     correct: bool,
 ) -> None:
     await conn.execute(
-        "INSERT OR REPLACE INTO vote (game_id, voter_user_id, target_slot, cast_at, correct)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (game_id, voter_user_id, target_slot, now, 1 if correct else 0),
+        "INSERT OR REPLACE INTO vote"
+        " (game_id, voter_user_id, round_number, target_slot, cast_at, correct)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (game_id, voter_user_id, round_number, target_slot, now, 1 if correct else 0),
     )
     await conn.commit()
+
+
+def _row_to_vote(r) -> Vote:
+    return Vote(
+        game_id=r["game_id"],
+        voter_user_id=r["voter_user_id"],
+        round_number=r["round_number"],
+        target_slot=r["target_slot"],
+        cast_at=r["cast_at"],
+        correct=bool(r["correct"]),
+    )
 
 
 async def get_votes_for_game(conn: aiosqlite.Connection, game_id: int) -> list[Vote]:
     cur = await conn.execute("SELECT * FROM vote WHERE game_id = ?", (game_id,))
     rows = await cur.fetchall()
-    return [
-        Vote(
-            game_id=r["game_id"],
-            voter_user_id=r["voter_user_id"],
-            target_slot=r["target_slot"],
-            cast_at=r["cast_at"],
-            correct=bool(r["correct"]),
-        )
-        for r in rows
-    ]
+    return [_row_to_vote(r) for r in rows]
+
+
+async def get_votes_for_round(
+    conn: aiosqlite.Connection, game_id: int, round_number: int
+) -> list[Vote]:
+    cur = await conn.execute(
+        "SELECT * FROM vote WHERE game_id = ? AND round_number = ?",
+        (game_id, round_number),
+    )
+    rows = await cur.fetchall()
+    return [_row_to_vote(r) for r in rows]
 
 
 # ---------- Score ----------

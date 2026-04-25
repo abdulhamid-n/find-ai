@@ -70,9 +70,14 @@ class BroadcastDiscussionOpen:
 
 @dataclass(frozen=True)
 class BroadcastDiscussionMessage:
-    """Solo-mode anonymous relay: rebroadcast a player message to all."""
+    """Solo-mode anonymous relay: rebroadcast a player message to all.
+
+    `sender_user_id` is the original author — excluded from the broadcast
+    so they don't see their own message echoed back to them.
+    """
     room_id: str
     text: str  # already prefixed "Anonymous: ..."
+    sender_user_id: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -426,9 +431,12 @@ class GameEngine:
                 slot_rows.append((i, shuffled_players[human_cursor].user_id, picked_names[i]))
                 human_cursor += 1
 
+        # Pull rounds_per_game from the room (configurable per-room before
+        # /start_game) and clamp to a sane bound.
+        rounds = max(1, min(20, room.rounds_per_game))
         qs = _questions.pick(
             _questions.load_default(),
-            self.config.rounds_per_game,
+            rounds,
             exclude=[],
             rng=self.rng,
         )
@@ -439,6 +447,7 @@ class GameEngine:
             room_id=room_id,
             ai_slot=ai_slot,
             current_phase=Phase.ANSWERING.value,
+            rounds_per_game=rounds,
             now=now,
         )
         await _db.insert_slots(self.conn, game_id=game_id, slots=slot_rows)
@@ -467,13 +476,13 @@ class GameEngine:
         q = next(r.question for r in rounds if r.round_number == round_number)
         slots = await _db.get_slots(self.conn, game_id)
         for s in slots:
-            if s.user_id is None or s.kicked:
-                continue
+            if s.user_id is None:
+                continue  # AI slot
             await self.emit(AskPlayer(
                 room_id=g.room_id,
                 user_id=s.user_id,
                 text=(
-                    f"Round {round_number} — Question:\n\n{q}\n\n"
+                    f"Round {round_number} of {g.rounds_per_game} — Question:\n\n{q}\n\n"
                     f"Reply here with your answer."
                 ),
             ))
@@ -530,8 +539,11 @@ class GameEngine:
         self._timers.pop(g.room_id, None)
         phase = Phase(g.current_phase)
         if phase is Phase.ANSWERING:
-            # Kick anyone who didn't submit.
-            await self._kick_nonresponders(game_id=game_id, round_number=g.current_round)
+            # We DO NOT kick non-responders any more. A player who misses
+            # round N can still play rounds N+1, N+2, ... — their slot just
+            # has no answer for this round and is excluded from this round's
+            # reveal. Permanent kicks were too aggressive in big lobbies and
+            # produced "I never see the questions" complaints.
             await self._close_answer_window(game_id=game_id)
         elif phase is Phase.DISCUSSING:
             await self._end_discussion(game_id=game_id)
@@ -733,56 +745,56 @@ class GameEngine:
         self._schedule_phase_timer(game_id=game_id, seconds=self.config.discussion_s)
 
     async def _end_discussion(self, *, game_id: int) -> None:
-        from imposter import db as _db
-
-        g = await _db.get_game(self.conn, game_id)
-        if g.current_round < self.config.rounds_per_game:
-            # Next round.
-            now = self._now()
-            next_round = g.current_round + 1
-            await _db.update_game_phase(
-                self.conn, game_id=game_id, phase=Phase.ANSWERING.value,
-                round_number=next_round, phase_started_at=now,
-            )
-            await self._ask_humans_for_answer(game_id=game_id, round_number=next_round)
-            self._schedule_phase_timer(
-                game_id=game_id, seconds=self.config.answer_window_s
-            )
-        else:
-            await self._begin_voting(game_id=game_id)
+        # Per-round voting: every round ends with a vote, regardless of which
+        # round we're on. The "advance to next round vs final reveal" logic
+        # moves to _close_voting.
+        await self._begin_voting(game_id=game_id)
 
     async def _begin_voting(self, *, game_id: int) -> None:
         from imposter import db as _db
 
+        g_pre = await _db.get_game(self.conn, game_id)
+        if g_pre is None or g_pre.status != "in_progress":
+            return
+        round_number = g_pre.current_round
         now = self._now()
         await _db.update_game_phase(
             self.conn, game_id=game_id, phase=Phase.VOTING.value,
-            round_number=self.config.rounds_per_game, phase_started_at=now,
+            round_number=round_number, phase_started_at=now,
         )
         g = await _db.get_game(self.conn, game_id)
         slots = await _db.get_slots(self.conn, game_id)
+        # Show all rounds revealed so far (1..current_round) — gives players
+        # a growing data set to vote on each round.
         all_answers = await _db.get_all_answers_for_game(self.conn, game_id)
+        relevant = [a for a in all_answers if a.round_number <= round_number]
 
-        # Build summary lines per slot: "Dilnoza:\n  R1: ...\n  R2: ...\n  R3: ..."
-        by_slot: dict[int, list[str]] = {}
         slot_names = {s.slot_index: s.fake_name for s in slots}
-        for a in all_answers:
+        by_slot: dict[int, list[str]] = {}
+        for a in relevant:
             by_slot.setdefault(a.slot_index, []).append(
                 f"  R{a.round_number}: {a.body}"
             )
         summary_blocks: list[str] = []
-        # Stable display order = slot_index
         for idx in sorted(by_slot):
             summary_blocks.append(f"{slot_names[idx]}:\n" + "\n".join(by_slot[idx]))
         summary = "\n\n".join(summary_blocks)
 
-        # Build inline keyboard: one button per non-kicked slot, excluding the
-        # voter's own slot. Callback data = "vote:<game_id>:<slot_index>".
+        # Buttons: one per slot that has at least one answer revealed so far.
+        # Slots with zero answers are obviously not the AI (AI always answers),
+        # so excluding them from the ballot is also fair to voters and avoids
+        # a long list of irrelevant options in big lobbies.
+        answered_slot_indices = {a.slot_index for a in relevant}
         buttons_base: list[tuple[str, str]] = [
             (s.fake_name, f"vote:{game_id}:{s.slot_index}")
             for s in slots
-            if not s.kicked
+            if s.slot_index in answered_slot_indices
         ]
+        round_label = (
+            f"Round {round_number} vote"
+            if round_number < g.rounds_per_game
+            else f"Final round ({round_number}) vote"
+        )
         for s in slots:
             if s.user_id is None or s.kicked:
                 continue
@@ -790,7 +802,10 @@ class GameEngine:
             await self.emit(AskPlayer(
                 room_id=g.room_id,
                 user_id=s.user_id,
-                text=f"All 3 rounds done. Who's the AI?\n\n{summary}",
+                text=(
+                    f"{round_label} — who's the AI?\n\n"
+                    f"{summary}"
+                ),
                 buttons=my_buttons,
             ))
         self._schedule_phase_timer(game_id=game_id, seconds=self.config.vote_window_s)
@@ -805,16 +820,15 @@ class GameEngine:
             raise WrongPhase(g.current_phase)
         slots = await _db.get_slots(self.conn, game_id)
         mine = next((s for s in slots if s.user_id == voter_user_id), None)
-        if mine is None or mine.kicked:
+        if mine is None:
             raise NotInGame(voter_user_id)
 
-        # Prevent voting for your own slot or a kicked slot (UI already hides, belt&braces).
         target = next((s for s in slots if s.slot_index == target_slot), None)
-        if target is None or target.kicked or target.slot_index == mine.slot_index:
+        if target is None or target.slot_index == mine.slot_index:
             raise GameError("invalid target")
 
-        # Already voted?
-        existing = await _db.get_votes_for_game(self.conn, game_id)
+        # Already voted IN THIS ROUND?
+        existing = await _db.get_votes_for_round(self.conn, game_id, g.current_round)
         if any(v.voter_user_id == voter_user_id for v in existing):
             raise AlreadyVoted(voter_user_id)
 
@@ -823,32 +837,54 @@ class GameEngine:
             self.conn,
             game_id=game_id,
             voter_user_id=voter_user_id,
+            round_number=g.current_round,
             target_slot=target_slot,
             now=self._now(),
             correct=correct,
         )
 
-        # All active humans voted?
-        active_humans = [s.user_id for s in slots if s.user_id is not None and not s.kicked]
-        voters = {v.voter_user_id for v in await _db.get_votes_for_game(self.conn, game_id)}
-        if voters >= set(active_humans):
+        # All active humans voted in this round?
+        human_slots = [s.user_id for s in slots if s.user_id is not None]
+        voters_this_round = {
+            v.voter_user_id
+            for v in await _db.get_votes_for_round(self.conn, game_id, g.current_round)
+        }
+        if voters_this_round >= set(human_slots):
             await self._close_voting(game_id=game_id)
 
     async def _close_voting(self, *, game_id: int) -> None:
         from imposter import db as _db
-        from imposter import scoring as _scoring
-
-        # Bail if the game was abandoned (e.g. host closed the room while
-        # voting). Without this, a late vote that triggers _close_voting
-        # would re-open a closed room via set_room_status('open') below.
-        g_check = await _db.get_game(self.conn, game_id)
-        if g_check is None or g_check.status != "in_progress":
-            return
-
-        self._cancel_timer(room_id=g_check.room_id)
-        settlement = await _scoring.settle_game(self.conn, game_id=game_id)
 
         g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            return
+        self._cancel_timer(room_id=g.room_id)
+
+        if g.current_round < g.rounds_per_game:
+            # More rounds to play — advance to the next round's ANSWERING.
+            now = self._now()
+            next_round = g.current_round + 1
+            await _db.update_game_phase(
+                self.conn, game_id=game_id, phase=Phase.ANSWERING.value,
+                round_number=next_round, phase_started_at=now,
+            )
+            await self._ask_humans_for_answer(game_id=game_id, round_number=next_round)
+            self._schedule_phase_timer(
+                game_id=game_id, seconds=self.config.answer_window_s
+            )
+        else:
+            # Last round's vote is in — settle and final reveal.
+            await self._final_reveal(game_id=game_id)
+
+    async def _final_reveal(self, *, game_id: int) -> None:
+        from imposter import db as _db
+        from imposter import scoring as _scoring
+
+        g = await _db.get_game(self.conn, game_id)
+        if g is None or g.status != "in_progress":
+            return
+        settlement = await _scoring.settle_game(self.conn, game_id=game_id)
+
         await self.emit(BroadcastFinal(
             room_id=g.room_id,
             ai_fake_name=settlement.ai_fake_name,
@@ -861,7 +897,6 @@ class GameEngine:
             ],
         ))
 
-        # Transition to GAME_OVER; room reopens so host can start another game.
         now = self._now()
         await _db.update_game_phase(
             self.conn, game_id=game_id, phase=Phase.GAME_OVER.value,

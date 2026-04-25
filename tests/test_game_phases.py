@@ -76,58 +76,66 @@ async def test_answer_window_timer_closes_round_even_if_nobody_submits(in_round_
     assert any(r.round_number == 1 for r in reveals)
 
 
-async def test_non_submitter_is_kicked_for_subsequent_rounds(in_round_1):
+async def test_non_submitter_is_NOT_kicked_under_new_rules(in_round_1):
+    """Old behavior: missing the 45s answer window → permanent kick.
+    New behavior: just absent from this round's reveal; can answer next round."""
     eng, _, g, sink, _ = in_round_1
-    # P3 and P4 submit; P2 does NOT.
     await eng.submit_answer(game_id=g.id, user_id=1, text="a")
     await eng.submit_answer(game_id=g.id, user_id=3, text="b")
     await eng.submit_answer(game_id=g.id, user_id=4, text="c")
-    # Let the 1s timer fire for the ANSWERING phase (p2 never submits).
+    # P2 never submits. Let answer-window timer expire.
     await asyncio.sleep(1.3)
     slots = await db.get_slots(eng.conn, g.id)
     p2_slot = next(s for s in slots if s.user_id == 2)
-    assert p2_slot.kicked is True
+    # Slot should NOT be flagged as kicked under the new rule.
+    assert p2_slot.kicked is False
 
 
-async def test_reveal_transitions_to_discussing_and_then_to_round2(in_round_1):
+async def test_round1_goes_into_voting_after_discussion(in_round_1):
+    """Per-round voting: discussion of any round leads into VOTING for that
+    same round, not directly to the next round's ANSWERING."""
     eng, _, g, sink, _ = in_round_1
-    # All four humans submit → AI answers → reveal → discussing → next round.
     for uid in (1, 2, 3, 4):
         await eng.submit_answer(game_id=g.id, user_id=uid, text=f"ans{uid}")
-    # After all humans submit, AI runs + reveal + discussion-start are immediate.
     await asyncio.sleep(0.05)
-    # We should see a BroadcastDiscussionOpen.
     assert any(
         isinstance(e, game.BroadcastDiscussionOpen) and e.round_number == 1
         for e in sink.events
     )
-    # Wait out the 1s discussion window.
-    await asyncio.sleep(1.2)
-    # Round 2 should have begun: AskPlayer events for round 2.
-    round2_asks = [
-        e for e in sink.events if isinstance(e, game.AskPlayer) and "Round 2" in e.text
-    ]
-    assert len(round2_asks) == 4
-
-
-async def test_after_round_3_transitions_to_voting(in_round_1):
-    eng, _, g, sink, _ = in_round_1
-    # Play through 3 rounds quickly.
-    for rnd in (1, 2, 3):
-        reloaded = await db.get_game(eng.conn, g.id)
-        assert reloaded.current_round == rnd
-        for uid in (1, 2, 3, 4):
-            await eng.submit_answer(game_id=g.id, user_id=uid, text=f"r{rnd}-u{uid}")
-        # Let discussion window elapse.
-        if rnd < 3:
-            await asyncio.sleep(1.2)
-    # After round 3 discussion, should transition to VOTING.
-    await asyncio.sleep(1.2)
+    # Wait out the 1s discussion window. Game should now be in VOTING.
+    await asyncio.sleep(1.3)
     g_after = await db.get_game(eng.conn, g.id)
     assert g_after.current_phase == game.Phase.VOTING.value
-    # Each human should have received an AskPlayer with vote buttons.
+    # Vote prompt with buttons should have gone to each human.
     vote_asks = [
         e for e in sink.events
         if isinstance(e, game.AskPlayer) and e.buttons is not None
     ]
     assert len(vote_asks) >= 4
+    # Round 2 should NOT have started yet (waiting for the vote).
+    round2_asks = [
+        e for e in sink.events if isinstance(e, game.AskPlayer)
+        and e.buttons is None and "Round 2" in e.text
+    ]
+    assert round2_asks == []
+
+
+async def test_voting_after_each_round_then_advances_to_next(in_round_1):
+    """Vote in round 1 (after discussion) → advances to round 2 ANSWERING."""
+    eng, _, g, sink, _ = in_round_1
+    # Round 1: answer + discuss → wait for VOTING phase.
+    for uid in (1, 2, 3, 4):
+        await eng.submit_answer(game_id=g.id, user_id=uid, text=f"r1u{uid}")
+    await asyncio.sleep(1.3)  # discussion timer
+    g_after = await db.get_game(eng.conn, g.id)
+    assert g_after.current_phase == game.Phase.VOTING.value
+    # Cast a vote from each human (target the AI slot for simplicity).
+    for uid in (1, 2, 3, 4):
+        await eng.submit_vote(
+            game_id=g.id, voter_user_id=uid, target_slot=g_after.ai_slot,
+        )
+    await asyncio.sleep(0.05)
+    # Should now be in round 2's ANSWERING phase.
+    g_round2 = await db.get_game(eng.conn, g.id)
+    assert g_round2.current_phase == game.Phase.ANSWERING.value
+    assert g_round2.current_round == 2
