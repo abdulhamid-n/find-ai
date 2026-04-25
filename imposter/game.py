@@ -42,9 +42,14 @@ class AskPlayer:
 
 @dataclass(frozen=True)
 class BroadcastLobby:
-    """Announce lobby state (join/leave/start) to every participant."""
+    """Announce lobby state (join/leave/start) to every participant.
+
+    `buttons`, when set, is rendered as an inline keyboard attached to the
+    message — used for the lobby action menu (Start game, End room).
+    """
     room_id: str
     text: str
+    buttons: Optional[list[tuple[str, str]]] = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,7 @@ class BroadcastFinal:
     correct_voter_names: list[str]
     wrong_voter_names: list[str]
     leaderboard_lines: list[str]  # pre-rendered
+    buttons: Optional[list[tuple[str, str]]] = None  # Play again / End room
 
 
 @dataclass(frozen=True)
@@ -256,8 +262,12 @@ class GameEngine:
             text=(
                 f"Room created. Share this link to invite players:\n"
                 f"t.me/YOUR_BOT?start={invite_token}\n\n"
-                f"Minimum {self.config.min_players} players. /start_game when ready."
+                f"Minimum {self.config.min_players} players. Tap Start when ready."
             ),
+            buttons=[
+                ("▶️ Start game", f"lobby:start:{room_id}"),
+                ("✖️ End room", f"lobby:end:{room_id}"),
+            ],
         ))
         return room
 
@@ -742,6 +752,10 @@ class GameEngine:
             correct_voter_names=settlement.correct_voter_names,
             wrong_voter_names=settlement.wrong_voter_names,
             leaderboard_lines=settlement.leaderboard_lines,
+            buttons=[
+                ("🔁 Play again", f"final:replay:{g.room_id}"),
+                ("🏁 End room", f"final:end:{g.room_id}"),
+            ],
         ))
 
         # Transition to GAME_OVER; room reopens so host can start another game.

@@ -62,9 +62,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     args = ctx.args or []
     if not args:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎮 New Game", callback_data="menu:newgame")],
+            [InlineKeyboardButton("📖 How to Play", callback_data="menu:tutorial:0")],
+        ])
         await update.effective_message.reply_text(
-            "Hi! Add me to a Telegram group and send /newgame to play there,\n"
-            "or have a friend send you a game invite link."
+            "Hi! I'm Find AI Bot — a multiplayer Turing-test party game.\n\n"
+            "Tap below to create a room, or learn how to play first.",
+            reply_markup=kb,
         )
         return
     token = args[0]
@@ -196,6 +201,235 @@ async def dm_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+# ---------- Tutorial slides ----------
+# Captions per slide (1-indexed to match assets/tutorial/0N.png filenames).
+# Telegram caption cap is 1024 chars — keep these short.
+TUTORIAL_SLIDES: list[str] = [
+    # 1 — intro
+    "Find AI Bot is a multiplayer Turing-test party game.\n\n"
+    "Each game, one of the players is secretly an AI trying to blend in. "
+    "Your job: read everyone's writing and find it.",
+    # 2 — two ways to start
+    "Two ways to play:\n\n"
+    "• Add the bot to any Telegram group and send /newgame in the group — "
+    "everyone in the group can join.\n\n"
+    "• Or just DM me /newgame and share the invite link with friends, no "
+    "group needed.",
+    # 3 — lobby
+    "Once the room is open, friends join with the invite link or /join.\n\n"
+    "You need at least 4 players. The host taps Start when the lobby is full.",
+    # 4 — answer
+    "Each round, I send the same question to everyone privately. You have 45 "
+    "seconds to answer.\n\n"
+    "The AI is one of you — it gets the question too and writes its own "
+    "answer in your group's style.",
+    # 5 — reveal & discuss
+    "When the round ends, all answers are revealed under random fake names — "
+    "nobody knows who wrote what.\n\n"
+    "Then there's a 45-second discussion phase. In a group, just talk. In "
+    "DM-only games, anything you send to me is rebroadcast anonymously to "
+    "the others.",
+    # 6 — vote & score
+    "After 3 rounds, everyone votes. Tap the fake name you think is the AI.\n\n"
+    "Right vote → +1 point. Run as many games as you want; the leaderboard "
+    "tracks who's the best AI-spotter in your room.",
+]
+
+
+def _tutorial_keyboard(idx: int) -> InlineKeyboardMarkup:
+    """Buttons for slide `idx` (0-based)."""
+    last = len(TUTORIAL_SLIDES) - 1
+    row: list[InlineKeyboardButton] = []
+    if idx > 0:
+        row.append(InlineKeyboardButton("◀️ Back", callback_data=f"menu:tutorial:{idx - 1}"))
+    if idx < last:
+        row.append(InlineKeyboardButton("Next ▶️", callback_data=f"menu:tutorial:{idx + 1}"))
+    else:
+        row.append(InlineKeyboardButton("✅ Done", callback_data="menu:tutorial_done"))
+    return InlineKeyboardMarkup([row])
+
+
+def _tutorial_slide_path(idx: int) -> str:
+    from pathlib import Path
+
+    return str(Path(__file__).resolve().parents[1] / "assets" / "tutorial" / f"{idx + 1:02d}.png")
+
+
+# ---------- Menu callback ----------
+
+async def menu_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles menu:newgame, menu:tutorial:N, menu:tutorial_done."""
+    from telegram import InputMediaPhoto
+
+    eng: _game.GameEngine = ctx.application.bot_data["engine"]
+    q = update.callback_query
+    await q.answer()
+    data = q.data or ""
+
+    if data == "menu:newgame":
+        try:
+            await eng.create_room(
+                host_user_id=q.from_user.id,
+                mode="solo",
+                host_display_name=q.from_user.first_name or f"user{q.from_user.id}",
+                group_chat_id=None,
+            )
+            # Engine emits BroadcastLobby (sent as a separate message by sink).
+            await q.edit_message_text(
+                "Room created! Share the invite link from the next message."
+            )
+        except _game.AlreadyInRoom as exc:
+            await q.edit_message_text(
+                f"You're already in a room ({exc}). /endgame first to start a new one."
+            )
+        return
+
+    if data == "menu:tutorial_done":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎮 New Game", callback_data="menu:newgame")],
+        ])
+        # Photo-message with text caption: edit caption, not text.
+        try:
+            await q.edit_message_caption(
+                caption="That's it. Ready to play?", reply_markup=kb
+            )
+        except Exception:  # noqa: BLE001 — fallback to plain markup edit
+            await q.edit_message_reply_markup(reply_markup=kb)
+        return
+
+    if data.startswith("menu:tutorial:"):
+        try:
+            idx = int(data.split(":")[2])
+        except (IndexError, ValueError):
+            return
+        idx = max(0, min(idx, len(TUTORIAL_SLIDES) - 1))
+        caption = TUTORIAL_SLIDES[idx]
+        keyboard = _tutorial_keyboard(idx)
+        slide_path = _tutorial_slide_path(idx)
+
+        if q.message and q.message.photo:
+            # Already a photo message — edit in place.
+            try:
+                with open(slide_path, "rb") as fh:
+                    await q.edit_message_media(
+                        media=InputMediaPhoto(media=fh, caption=caption),
+                        reply_markup=keyboard,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("tutorial edit_media failed: %r", exc)
+            return
+
+        # First entry from the text menu — send a NEW photo message and clear
+        # the original menu so we don't have stale buttons hanging around.
+        try:
+            await q.edit_message_text("Tutorial loading…")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with open(slide_path, "rb") as fh:
+                await ctx.bot.send_photo(
+                    chat_id=q.from_user.id,
+                    photo=fh,
+                    caption=caption,
+                    reply_markup=keyboard,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("tutorial send_photo failed: %r", exc)
+        return
+
+
+# ---------- Lobby action callback ----------
+
+async def lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles lobby:start:<room_id>, lobby:end:<room_id>."""
+    from imposter import db as _db
+
+    eng: _game.GameEngine = ctx.application.bot_data["engine"]
+    q = update.callback_query
+    data = q.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await q.answer()
+        return
+    _, action, room_id = parts
+    user_id = q.from_user.id
+
+    room = await _db.get_room(eng.conn, room_id)
+    if room is None:
+        await q.answer("Room no longer exists.", show_alert=True)
+        return
+    if room.host_user_id != user_id:
+        await q.answer("Only the host can do this.", show_alert=True)
+        return
+
+    if action == "start":
+        try:
+            await eng.begin_game(room_id=room_id, requester_user_id=user_id)
+            await q.answer("Starting…")
+        except _game.NotEnoughPlayers as exc:
+            await q.answer(
+                f"Need at least {eng.config.min_players} players (have {exc}).",
+                show_alert=True,
+            )
+        except _game.RoomNotOpen:
+            await q.answer("Game is already in progress or room is closed.", show_alert=True)
+        except _game.GameError as exc:
+            await q.answer(f"Couldn't start: {exc}", show_alert=True)
+        return
+
+    if action == "end":
+        await eng.close_room(room_id=room_id, reason="Host ended the room.")
+        await q.answer("Room closed.")
+        return
+
+    await q.answer()
+
+
+# ---------- Final-reveal action callback ----------
+
+async def final_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles final:replay:<room_id>, final:end:<room_id>."""
+    from imposter import db as _db
+
+    eng: _game.GameEngine = ctx.application.bot_data["engine"]
+    q = update.callback_query
+    data = q.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await q.answer()
+        return
+    _, action, room_id = parts
+    user_id = q.from_user.id
+
+    room = await _db.get_room(eng.conn, room_id)
+    if room is None:
+        await q.answer("Room no longer exists.", show_alert=True)
+        return
+    if room.host_user_id != user_id:
+        await q.answer("Only the host can do this.", show_alert=True)
+        return
+
+    if action == "replay":
+        try:
+            await eng.begin_game(room_id=room_id, requester_user_id=user_id)
+            await q.answer("Starting a new game…")
+        except _game.NotEnoughPlayers as exc:
+            await q.answer(
+                f"Need at least {eng.config.min_players} players (have {exc}).",
+                show_alert=True,
+            )
+        except _game.GameError as exc:
+            await q.answer(f"Couldn't restart: {exc}", show_alert=True)
+        return
+
+    if action == "end":
+        await eng.close_room(room_id=room_id, reason="Host ended the room.")
+        await q.answer("Room closed.")
+        return
+
+    await q.answer()
+
+
 # ---------- Vote callback ----------
 
 async def vote_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -230,7 +464,14 @@ def build_event_sink(application: Application, settings: Settings):
 
     bot = application.bot
 
-    async def _broadcast(room_id: str, text: str) -> None:
+    def _kb(buttons) -> "InlineKeyboardMarkup | None":
+        if not buttons:
+            return None
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton(label, callback_data=cb)] for label, cb in buttons]
+        )
+
+    async def _broadcast(room_id: str, text: str, buttons=None) -> None:
         """Send `text` to the right surface for the room (group chat or each player in DM)."""
         from imposter import db as _db
 
@@ -238,16 +479,21 @@ def build_event_sink(application: Application, settings: Settings):
         room = await _db.get_room(conn, room_id)
         if room is None:
             return
+        markup = _kb(buttons)
         if room.mode == "group" and room.group_chat_id is not None:
             try:
-                await bot.send_message(chat_id=room.group_chat_id, text=text)
+                await bot.send_message(
+                    chat_id=room.group_chat_id, text=text, reply_markup=markup
+                )
             except Exception as exc:  # noqa: BLE001
                 log.warning("group send failed: %r", exc)
         else:
             players = await _db.get_players(conn, room_id)
             for p in players:
                 try:
-                    await bot.send_message(chat_id=p.user_id, text=text)
+                    await bot.send_message(
+                        chat_id=p.user_id, text=text, reply_markup=markup
+                    )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("DM to %d failed: %r", p.user_id, exc)
                     now = int(__import__("time").time())
@@ -273,7 +519,7 @@ def build_event_sink(application: Application, settings: Settings):
                 await _dm(ev.user_id, ev.text, buttons=ev.buttons)
             elif isinstance(ev, _game.BroadcastLobby):
                 text = await _format_link_in_text(ev.text)
-                await _broadcast(ev.room_id, text)
+                await _broadcast(ev.room_id, text, buttons=ev.buttons)
             elif isinstance(ev, _game.BroadcastReveal):
                 lines = [f"Round {ev.round_number} answers:", ""]
                 for name, body in ev.answers:
@@ -297,7 +543,7 @@ def build_event_sink(application: Application, settings: Settings):
                     "Leaderboard:",
                     *ev.leaderboard_lines,
                 ]
-                await _broadcast(ev.room_id, "\n".join(lines))
+                await _broadcast(ev.room_id, "\n".join(lines), buttons=ev.buttons)
             elif isinstance(ev, _game.BroadcastRoomClosed):
                 await _broadcast(ev.room_id, f"Room closed. {ev.text}")
             elif isinstance(ev, _game.AbortGame):
@@ -322,5 +568,8 @@ def register(
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, dm_text)
     )
-    # Vote buttons.
+    # Inline button callbacks.
+    application.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
+    application.add_handler(CallbackQueryHandler(lobby_callback, pattern=r"^lobby:"))
+    application.add_handler(CallbackQueryHandler(final_callback, pattern=r"^final:"))
     application.add_handler(CallbackQueryHandler(vote_callback, pattern=r"^vote:"))
