@@ -221,8 +221,8 @@ TUTORIAL_SLIDES: list[str] = [
     # 4 — answer
     "Each round, I send the same question to everyone privately. You have 45 "
     "seconds to answer.\n\n"
-    "The AI is one of you — it gets the question too and writes its own "
-    "answer in your group's style.",
+    "The AI is one of the players too — it sees the same question and writes "
+    "its own answer alongside yours.",
     # 5 — reveal & discuss
     "When the round ends, all answers are revealed under random fake names — "
     "nobody knows who wrote what.\n\n"
@@ -255,6 +255,28 @@ def _tutorial_slide_path(idx: int) -> str:
     return str(Path(__file__).resolve().parents[1] / "assets" / "tutorial" / f"{idx + 1:02d}.png")
 
 
+# ---------- Helpers ----------
+
+async def _edit_text_or_caption(q, *, text: str, reply_markup=None) -> None:
+    """Edit a callback's source message in place. Detects whether the source
+    was a text or photo message — Telegram's API splits these (edit_message_text
+    rejects photo messages with BadRequest, edit_message_caption rejects text)."""
+    msg = q.message
+    is_media = bool(msg and (msg.photo or msg.video or msg.animation or msg.document))
+    try:
+        if is_media:
+            await q.edit_message_caption(caption=text, reply_markup=reply_markup)
+        else:
+            await q.edit_message_text(text=text, reply_markup=reply_markup)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("edit failed (%s), falling back to markup-only: %r",
+                    "caption" if is_media else "text", exc)
+        try:
+            await q.edit_message_reply_markup(reply_markup=reply_markup)
+        except Exception as exc2:  # noqa: BLE001
+            log.warning("markup edit also failed: %r", exc2)
+
+
 # ---------- Menu callback ----------
 
 async def menu_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -267,6 +289,9 @@ async def menu_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     data = q.data or ""
 
     if data == "menu:newgame":
+        replay_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📖 Replay tutorial", callback_data="menu:tutorial:0")],
+        ])
         try:
             await eng.create_room(
                 host_user_id=q.from_user.id,
@@ -275,23 +300,29 @@ async def menu_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 group_chat_id=None,
             )
             # Engine emits BroadcastLobby (sent as a separate message by sink).
-            await q.edit_message_text(
-                "Room created! Share the invite link from the next message."
+            await _edit_text_or_caption(
+                q,
+                text="Room created! Check the lobby below.",
+                reply_markup=replay_kb,
             )
         except _game.AlreadyInRoom as exc:
-            await q.edit_message_text(
-                f"You're already in a room ({exc}). /endgame first to start a new one."
+            await _edit_text_or_caption(
+                q,
+                text=f"You're already in a room ({exc}). /endgame first to start a new one.",
+                reply_markup=replay_kb,
             )
         return
 
     if data == "menu:tutorial_done":
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🎮 New Game", callback_data="menu:newgame")],
+            [InlineKeyboardButton("🔁 Replay tutorial", callback_data="menu:tutorial:0")],
         ])
         # Photo-message with text caption: edit caption, not text.
         try:
             await q.edit_message_caption(
-                caption="That's it. Ready to play?", reply_markup=kb
+                caption="That's it. Ready to play? You can replay this any time.",
+                reply_markup=kb,
             )
         except Exception:  # noqa: BLE001 — fallback to plain markup edit
             await q.edit_message_reply_markup(reply_markup=kb)
