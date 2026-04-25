@@ -126,6 +126,11 @@ class GameConfig:
     vote_window_s: int = 60
     drama_pause_s: int = 10
     room_idle_timeout_s: int = 30 * 60
+    # How long an OPEN (not-yet-started) room can sit with no joins/host
+    # interaction before the watchdog auto-closes it.
+    lobby_idle_timeout_s: int = 10 * 60
+    # How often the watchdog scans for stale open rooms.
+    idle_watchdog_interval_s: int = 60
     min_players: int = 4
     max_players: int = 10
     char_cap: int = 200
@@ -314,6 +319,41 @@ class GameEngine:
             text=f"{display_name} joined ({count}/{self.config.min_players}+).",
         ))
         return room
+
+    def start_idle_watchdog(self) -> None:
+        """Spawn a background task that auto-closes idle 'open' rooms.
+
+        Runs once at bot startup. The task sleeps for `idle_watchdog_interval_s`
+        between scans. Tests skip this by not calling it.
+        """
+        if getattr(self, "_idle_watchdog_task", None) is not None:
+            return
+        self._idle_watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
+
+    async def _idle_watchdog_loop(self) -> None:
+        import logging
+        logger = logging.getLogger(__name__)
+        while True:
+            try:
+                await asyncio.sleep(self.config.idle_watchdog_interval_s)
+            except asyncio.CancelledError:
+                return
+            try:
+                await self._close_idle_rooms()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("idle watchdog scan failed: %r", exc)
+
+    async def _close_idle_rooms(self) -> None:
+        from imposter import db as _db
+
+        threshold = self._now() - self.config.lobby_idle_timeout_s
+        stale = await _db.list_open_rooms_idle_since(self.conn, threshold)
+        for room in stale:
+            mins = self.config.lobby_idle_timeout_s // 60
+            await self.close_room(
+                room_id=room.id,
+                reason=f"Closed automatically after {mins} min of inactivity.",
+            )
 
     async def close_room(self, *, room_id: str, reason: str) -> None:
         from imposter import db as _db

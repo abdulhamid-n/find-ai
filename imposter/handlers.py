@@ -59,9 +59,20 @@ async def cmd_newgame(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     eng: _game.GameEngine = ctx.application.bot_data["engine"]
+    settings: Settings = ctx.application.bot_data["settings"]
     user = update.effective_user
     args = ctx.args or []
     if not args:
+        # If the user already has an active room, re-show the lobby card
+        # (with the invite link) instead of the boilerplate menu — otherwise
+        # the link gets buried in chat history and they have no way back.
+        from imposter import db as _db
+
+        room_id = await _db.find_open_room_for_user(eng.conn, user.id)
+        if room_id is not None:
+            text, kb = await _build_lobby_card(eng, settings, room_id, user.id)
+            await update.effective_message.reply_text(text, reply_markup=kb)
+            return
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🎮 New Game", callback_data="menu:newgame")],
             [InlineKeyboardButton("📖 How to Play", callback_data="menu:tutorial:0")],
@@ -257,6 +268,32 @@ def _tutorial_slide_path(idx: int) -> str:
 
 # ---------- Helpers ----------
 
+async def _build_lobby_card(eng, settings, room_id: str, viewer_user_id: int):
+    """Build (text, InlineKeyboardMarkup) describing the user's current room.
+
+    Includes the invite link so the user can re-share at any time. Buttons
+    show Start/End only for the host; non-hosts see "Waiting for host...".
+    """
+    from imposter import db as _db
+
+    room = await _db.get_room(eng.conn, room_id)
+    players = await _db.get_players(eng.conn, room_id)
+    n = len(players)
+    is_host = room.host_user_id == viewer_user_id
+    text = (
+        f"You're in room {room.id} ({n}/{eng.config.min_players}+ players).\n\n"
+        f"Invite link:\nt.me/{settings.bot_username}?start={room.invite_token}\n\n"
+        f"{'Tap Start when ready.' if is_host else 'Waiting for the host to start the game.'}"
+    )
+    rows = []
+    if is_host:
+        rows.append([InlineKeyboardButton("▶️ Start game", callback_data=f"lobby:start:{room_id}")])
+        rows.append([InlineKeyboardButton("✖️ End room", callback_data=f"lobby:end:{room_id}")])
+    else:
+        rows.append([InlineKeyboardButton("✖️ Leave room", callback_data=f"lobby:leave:{room_id}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
 async def _edit_text_or_caption(q, *, text: str, reply_markup=None) -> None:
     """Edit a callback's source message in place. Detects whether the source
     was a text or photo message — Telegram's API splits these (edit_message_text
@@ -306,11 +343,12 @@ async def menu_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 reply_markup=replay_kb,
             )
         except _game.AlreadyInRoom as exc:
-            await _edit_text_or_caption(
-                q,
-                text=f"You're already in a room ({exc}). /endgame first to start a new one.",
-                reply_markup=replay_kb,
-            )
+            # Don't just leave them stranded with an error — show the
+            # existing lobby card with the invite link so they can share.
+            settings: Settings = ctx.application.bot_data["settings"]
+            text, kb = await _build_lobby_card(eng, settings, str(exc), q.from_user.id)
+            text = f"You're already in this room. Share this link or use the buttons below.\n\n{text}"
+            await _edit_text_or_caption(q, text=text, reply_markup=kb)
         return
 
     if data == "menu:tutorial_done":
@@ -389,6 +427,19 @@ async def lobby_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     if room is None:
         await q.answer("Room no longer exists.", show_alert=True)
         return
+
+    # "leave" is the only non-host action; everything else requires host.
+    if action == "leave":
+        if room.host_user_id == user_id:
+            await q.answer(
+                "You're the host — use End room instead.", show_alert=True
+            )
+            return
+        await _db.mark_player_left(eng.conn, room_id, user_id, eng._now())
+        await q.answer("Left the room.")
+        await _edit_text_or_caption(q, text="You left the room.", reply_markup=None)
+        return
+
     if room.host_user_id != user_id:
         await q.answer("Only the host can do this.", show_alert=True)
         return

@@ -143,6 +143,49 @@ async def test_resume_advances_game_stuck_in_reveal():
 # Finding 3 — rejoin after left_at clears the marker
 # -------------------------------------------------------------------------
 
+async def test_idle_open_room_is_auto_closed_by_watchdog():
+    """Open rooms whose last_activity_at is older than lobby_idle_timeout_s
+    should be auto-closed by _close_idle_rooms."""
+    conn = await db.connect(":memory:")
+    await db.init_schema(conn)
+    sink = _Sink()
+    cfg = game.GameConfig(lobby_idle_timeout_s=600)
+    eng = game.GameEngine(
+        conn=conn, llm=_LLM(), emit=sink, config=cfg, rng=random.Random(0)
+    )
+    # Create a room with last_activity_at far in the past.
+    now = int(time.time())
+    stale = now - 700  # 11.7 min ago
+    await db.insert_room(
+        conn, room_id="rIdle", host_user_id=1, mode="solo", group_chat_id=None,
+        invite_token="tIdle", created_at=stale,
+    )
+    # Force last_activity_at into the past (insert_room sets it to created_at,
+    # but we want to ensure the threshold logic is what's working).
+    await conn.execute(
+        "UPDATE room SET last_activity_at = ? WHERE id = ?", (stale, "rIdle"),
+    )
+    await conn.commit()
+
+    # And one fresh room that should NOT be closed.
+    await db.insert_room(
+        conn, room_id="rFresh", host_user_id=2, mode="solo", group_chat_id=None,
+        invite_token="tFresh", created_at=now,
+    )
+
+    await eng._close_idle_rooms()
+
+    stale_after = await db.get_room(conn, "rIdle")
+    fresh_after = await db.get_room(conn, "rFresh")
+    assert stale_after.status == "closed", "stale open room must be closed"
+    assert fresh_after.status == "open", "fresh open room must NOT be closed"
+    # Should have emitted a BroadcastRoomClosed for the stale one.
+    closed_events = [e for e in sink.events if isinstance(e, game.BroadcastRoomClosed)]
+    assert len(closed_events) == 1
+    assert closed_events[0].room_id == "rIdle"
+    await conn.close()
+
+
 async def test_insert_player_clears_left_at_on_rejoin():
     conn = await db.connect(":memory:")
     await db.init_schema(conn)

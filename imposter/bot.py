@@ -62,7 +62,9 @@ async def build_application(settings: Settings):
     # (or any other event) can fire during resume.
     application.bot_data["engine"] = engine
     application.bot_data["conn"] = conn
+    application.bot_data["settings"] = settings
     await engine.resume_in_progress_games()
+    engine.start_idle_watchdog()
     handlers.register(application, engine=engine, settings=settings)
     return application
 
