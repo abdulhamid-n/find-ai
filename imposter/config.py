@@ -11,12 +11,13 @@ class Settings:
     telegram_token: str
     db_path: str
     bot_username: str  # e.g. "imposter_bot", used for deep-link URLs
-    # Exactly one of these is set. The one that's set determines which LLM
-    # adapter bot.py constructs. Explicit LLM_PROVIDER env var wins if both keys
-    # are present.
+    # Exactly one of these is the active credential. Provider auto-detect
+    # picks the first present in this priority order: openrouter,
+    # anthropic, google. Override with LLM_PROVIDER env var.
     anthropic_api_key: Optional[str]
     google_api_key: Optional[str]
-    llm_provider: str  # "anthropic" | "google"
+    openrouter_api_key: Optional[str]
+    llm_provider: str  # "openrouter" | "anthropic" | "google"
     llm_model: Optional[str]  # None = adapter default
 
     @classmethod
@@ -33,26 +34,38 @@ class Settings:
             or os.environ.get("GEMINI_API_KEY")
             or None
         )
+        openrouter_key = os.environ.get("OPENROUTER_API_KEY") or None
         explicit = (os.environ.get("LLM_PROVIDER") or "").strip().lower() or None
 
-        if explicit == "anthropic":
+        # Explicit override wins.
+        if explicit in ("openrouter", "or"):
+            provider = "openrouter"
+        elif explicit == "anthropic":
             provider = "anthropic"
         elif explicit in ("google", "gemini"):
             provider = "google"
-        elif anthropic_key and not google_key:
+        elif explicit:
+            raise RuntimeError(
+                f"LLM_PROVIDER={explicit!r} not recognized. "
+                "Use openrouter | anthropic | google."
+            )
+        # No override — auto-pick first available, prefer OpenRouter (highest
+        # quality default, easiest to swap models inside).
+        elif openrouter_key:
+            provider = "openrouter"
+        elif anthropic_key:
             provider = "anthropic"
-        elif google_key and not anthropic_key:
+        elif google_key:
             provider = "google"
-        elif anthropic_key and google_key:
-            # Both present, no LLM_PROVIDER override — prefer Anthropic (the
-            # spec default).
-            provider = "anthropic"
         else:
             raise RuntimeError(
-                "No LLM credentials found. Set ANTHROPIC_API_KEY or "
-                "GOOGLE_API_KEY (also accepted: GEMINI_API_KEY)."
+                "No LLM credentials found. Set OPENROUTER_API_KEY, "
+                "ANTHROPIC_API_KEY, or GOOGLE_API_KEY (also: GEMINI_API_KEY)."
             )
 
+        # Verify the picked provider has a key.
+        if provider == "openrouter" and not openrouter_key:
+            raise RuntimeError("LLM_PROVIDER=openrouter but OPENROUTER_API_KEY is unset.")
         if provider == "anthropic" and not anthropic_key:
             raise RuntimeError("LLM_PROVIDER=anthropic but ANTHROPIC_API_KEY is unset.")
         if provider == "google" and not google_key:
@@ -66,6 +79,7 @@ class Settings:
             bot_username=_req("BOT_USERNAME"),
             anthropic_api_key=anthropic_key,
             google_api_key=google_key,
+            openrouter_api_key=openrouter_key,
             llm_provider=provider,
             llm_model=os.environ.get("LLM_MODEL") or None,
         )

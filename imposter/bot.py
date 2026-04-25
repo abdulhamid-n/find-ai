@@ -19,6 +19,13 @@ log = logging.getLogger("imposter.bot")
 
 
 def _build_llm(settings: Settings):
+    if settings.llm_provider == "openrouter":
+        assert settings.openrouter_api_key
+        kwargs = {"api_key": settings.openrouter_api_key}
+        if settings.llm_model:
+            kwargs["model"] = settings.llm_model
+        log.info("LLM: OpenRouter (%s)", settings.llm_model or ai.OPENROUTER_MODEL)
+        return ai.OpenRouterAdapter(**kwargs)
     if settings.llm_provider == "anthropic":
         assert settings.anthropic_api_key
         kwargs = {"api_key": settings.anthropic_api_key}

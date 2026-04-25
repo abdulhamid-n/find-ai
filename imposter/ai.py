@@ -1,8 +1,9 @@
 """LLM adapter. The only file that knows LLM provider SDKs exist.
 
 Everything outside this module calls the LLMAdapter Protocol. Swap providers
-by constructing a different adapter class in bot.py. Two are shipped:
-ClaudeHaikuAdapter (Anthropic) and GeminiFlashAdapter (Google).
+by constructing a different adapter class in bot.py. Three are shipped:
+ClaudeHaikuAdapter (Anthropic), GeminiFlashAdapter (Google), and
+OpenRouterAdapter (OpenAI-compatible gateway to many models).
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ log = logging.getLogger(__name__)
 
 ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
 GEMINI_MODEL = "gemini-flash-latest"  # alias to current Flash — override via env
+OPENROUTER_MODEL = "anthropic/claude-sonnet-4.6"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 _ANTI_PATTERNS = (
     "Rules:\n"
@@ -141,6 +144,49 @@ class GeminiFlashAdapter:
             ),
         )
         return (response.text or "").strip()
+
+
+class OpenRouterAdapter:
+    """Concrete LLMAdapter backed by OpenRouter (OpenAI-compatible API).
+
+    OpenRouter proxies many providers (Anthropic, Google, OpenAI, Meta, ...)
+    behind a single API key and a single OpenAI-shaped /chat/completions
+    endpoint. To switch the underlying model, change `model` — the prompt
+    and parameter handling stay the same.
+
+    Default `anthropic/claude-sonnet-4.6` for the best blending quality
+    available at a moderate cost (~$0.008/game per spec estimate).
+    """
+
+    # HTTP headers OpenRouter uses for "app attribution" (visible on their
+    # dashboard). Optional but polite; helps OpenRouter route + rank apps.
+    _APP_HEADERS = {
+        "HTTP-Referer": "https://github.com/imposter-bot",
+        "X-Title": "Find AI Bot",
+    }
+
+    def __init__(self, api_key: str, model: str = OPENROUTER_MODEL):
+        from openai import AsyncOpenAI
+
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=OPENROUTER_BASE_URL,
+            default_headers=self._APP_HEADERS,
+        )
+        self._model = model
+
+    async def generate_answer(self, prompt: Prompt) -> str:
+        completion = await self._client.chat.completions.create(
+            model=self._model,
+            max_tokens=prompt.max_tokens,
+            temperature=prompt.temperature,
+            messages=[
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user},
+            ],
+        )
+        choice = completion.choices[0]
+        return (choice.message.content or "").strip()
 
 
 T = TypeVar("T")
