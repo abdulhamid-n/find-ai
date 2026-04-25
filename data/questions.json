@@ -126,28 +126,28 @@
         "What's a tab you've had open for way too long and won't close?"
       ]
     },
-    "flirty": {
-      "name": "Flirty",
-      "description": "Crush, dating, and mild-spice questions.",
+    "games": {
+      "name": "Games",
+      "description": "Video, board, mobile, party — gaming questions.",
       "questions": [
-        "What's the most attractive non-physical trait?",
-        "What's a weird red flag that everyone ignores?",
-        "What's the worst pickup line you've ever heard?",
-        "What's a dealbreaker that everyone calls petty?",
-        "What's something you find weirdly attractive?",
-        "What's the cringiest crush you've ever had?",
-        "What's a romantic gesture that's actually overrated?",
-        "What's a song you cannot listen to with someone you like?",
-        "What's an ideal first date in one phrase?",
-        "What's a bad take on love that everyone has?",
-        "What's a love-story trope that's secretly unrealistic?",
-        "What's a romantic movie that's secretly weird if you think about it?",
-        "What's a kind of compliment that always lands?",
-        "What's the worst love advice you've gotten?",
-        "What's a tiny green flag people undervalue?",
-        "What makes a perfectly normal trait suddenly attractive?",
-        "What's a compliment you've never been given but want?",
-        "What's a song that should be illegal to play on a date?"
+        "What's a game you've put way too many hours into?",
+        "What's a boss fight that broke you?",
+        "What's a multiplayer game that ruined a friendship?",
+        "What's a mobile game you're embarrassed to admit you played?",
+        "What's the worst Mario Kart character to main?",
+        "What's a game everyone loves but you can't get into?",
+        "What's a board game that should be banned at family gatherings?",
+        "What's a game mechanic that always frustrates you?",
+        "What's a video game ending you still think about?",
+        "What's a video game character you'd want on your side IRL?",
+        "What's a game that's secretly a workout?",
+        "What's the best snack to play games with?",
+        "What's a game you're irrationally good at?",
+        "What's a game you've rage-quit and never came back to?",
+        "What's a card game with rules that should be standardized already?",
+        "What's a guilty-pleasure mobile game?",
+        "What's the most overrated party game?",
+        "What's a game that's better solo than multiplayer?"
       ]
     },
     "nostalgia": {
