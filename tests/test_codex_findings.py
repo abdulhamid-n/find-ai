@@ -221,6 +221,41 @@ def test_lobby_timeout_picker_returns_correct_tier():
     assert eng._lobby_idle_timeout_for(10) == 3600
 
 
+async def test_consecutive_games_in_room_dont_repeat_questions():
+    """begin_game excludes questions used in the recent N games of the same
+    room, so back-to-back games pick fresh questions until the bank is
+    nearly exhausted."""
+    conn = await db.connect(":memory:")
+    await db.init_schema(conn)
+    sink = _Sink()
+    cfg = game.GameConfig(
+        answer_window_s=0, discussion_s=0, vote_window_s=0,
+        rounds_per_game=3, min_players=2,
+    )
+    eng = game.GameEngine(
+        conn=conn, llm=_LLM(), emit=sink, config=cfg, rng=random.Random(0),
+    )
+    room = await eng.create_room(host_user_id=1, mode="solo", host_display_name="H")
+    await eng.join_room_by_token(invite_token=room.invite_token, user_id=2, display_name="P")
+
+    # Play three games back to back, collecting the question sets.
+    seen_sets: list[set[str]] = []
+    for _ in range(3):
+        g = await eng.begin_game(room_id=room.id, requester_user_id=1)
+        rounds = await db.get_rounds(conn, g.id)
+        seen_sets.append({r.question for r in rounds})
+        # Force-end the game so begin_game can run again.
+        await db.set_game_status(conn, g.id, "completed", 0)
+        await db.set_room_status(conn, room.id, "open")
+
+    # No question should appear in two of the three games.
+    all_qs = [q for s in seen_sets for q in s]
+    assert len(all_qs) == len(set(all_qs)), (
+        f"questions repeated across consecutive games in same room: {all_qs}"
+    )
+    await conn.close()
+
+
 async def test_insert_player_clears_left_at_on_rejoin():
     conn = await db.connect(":memory:")
     await db.init_schema(conn)

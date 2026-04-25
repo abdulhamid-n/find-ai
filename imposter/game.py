@@ -449,12 +449,20 @@ class GameEngine:
         # Pull rounds_per_game from the room (configurable per-room before
         # /start_game) and clamp to a sane bound.
         rounds = max(1, min(20, room.rounds_per_game))
-        qs = _questions.pick(
-            _questions.load_default(),
-            rounds,
-            exclude=[],
-            rng=self.rng,
+        # Exclude questions used in the recent games of THIS room so back-to-
+        # back games don't repeat. Fall back to the full bank if the room
+        # has burned through it.
+        bank = _questions.load_default()
+        recently_used = await _db.get_questions_used_in_room(
+            self.conn, room_id, last_n_games=8,
         )
+        try:
+            qs = _questions.pick(
+                bank, rounds, exclude=recently_used, rng=self.rng,
+            )
+        except ValueError:
+            # Recent-games window has consumed the bank. Allow repeats.
+            qs = _questions.pick(bank, rounds, exclude=[], rng=self.rng)
 
         await _db.set_room_status(self.conn, room_id, "playing")
         game_id = await _db.insert_game(

@@ -389,6 +389,25 @@ async def count_players_in_room(conn: aiosqlite.Connection, room_id: str) -> int
     return int(row["c"])
 
 
+async def get_questions_used_in_room(
+    conn: aiosqlite.Connection, room_id: str, last_n_games: int = 8
+) -> list[str]:
+    """Return DISTINCT questions used in the most recent `last_n_games` games
+    in this room. Used by begin_game to avoid showing the same questions in
+    consecutive games. With an 8-game window and 3 questions per game,
+    excludes up to ~24 questions — comfortably below the 45-question bank.
+    """
+    cur = await conn.execute(
+        "SELECT DISTINCT r.question FROM round r"
+        " WHERE r.game_id IN ("
+        "   SELECT id FROM game WHERE room_id = ? ORDER BY id DESC LIMIT ?"
+        " )",
+        (room_id, last_n_games),
+    )
+    rows = await cur.fetchall()
+    return [r["question"] for r in rows]
+
+
 async def list_open_rooms(conn: aiosqlite.Connection) -> list[Room]:
     """Return all rooms in `open` status. Used by the idle-room watchdog,
     which applies a per-room threshold based on player count."""
