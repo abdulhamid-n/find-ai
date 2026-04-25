@@ -126,9 +126,12 @@ class GameConfig:
     vote_window_s: int = 60
     drama_pause_s: int = 10
     room_idle_timeout_s: int = 30 * 60
-    # How long an OPEN (not-yet-started) room can sit with no joins/host
-    # interaction before the watchdog auto-closes it.
-    lobby_idle_timeout_s: int = 10 * 60
+    # Tiered idle thresholds for OPEN (not-yet-started) rooms. Bigger lobbies
+    # get more patience because the host is presumably actively recruiting and
+    # players are presumably actively waiting. The picker is _lobby_idle_timeout_for.
+    lobby_idle_timeout_s: int = 10 * 60       # 1 player (host alone) → 10 min
+    lobby_idle_timeout_medium_s: int = 30 * 60  # 2–3 players → 30 min
+    lobby_idle_timeout_large_s: int = 60 * 60   # 4+ players → 1 hour
     # How often the watchdog scans for stale open rooms.
     idle_watchdog_interval_s: int = 60
     min_players: int = 4
@@ -343,17 +346,28 @@ class GameEngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("idle watchdog scan failed: %r", exc)
 
+    def _lobby_idle_timeout_for(self, player_count: int) -> int:
+        """Idle threshold (seconds) for a lobby of `player_count` players."""
+        if player_count >= 4:
+            return self.config.lobby_idle_timeout_large_s
+        if player_count >= 2:
+            return self.config.lobby_idle_timeout_medium_s
+        return self.config.lobby_idle_timeout_s
+
     async def _close_idle_rooms(self) -> None:
         from imposter import db as _db
 
-        threshold = self._now() - self.config.lobby_idle_timeout_s
-        stale = await _db.list_open_rooms_idle_since(self.conn, threshold)
-        for room in stale:
-            mins = self.config.lobby_idle_timeout_s // 60
-            await self.close_room(
-                room_id=room.id,
-                reason=f"Closed automatically after {mins} min of inactivity.",
-            )
+        now = self._now()
+        rooms = await _db.list_open_rooms(self.conn)
+        for room in rooms:
+            n = await _db.count_players_in_room(self.conn, room.id)
+            timeout = self._lobby_idle_timeout_for(n)
+            if (now - room.last_activity_at) >= timeout:
+                mins = timeout // 60
+                await self.close_room(
+                    room_id=room.id,
+                    reason=f"Closed automatically after {mins} min of inactivity.",
+                )
 
     async def close_room(self, *, room_id: str, reason: str) -> None:
         from imposter import db as _db

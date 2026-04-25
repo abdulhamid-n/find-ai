@@ -143,47 +143,81 @@ async def test_resume_advances_game_stuck_in_reveal():
 # Finding 3 — rejoin after left_at clears the marker
 # -------------------------------------------------------------------------
 
-async def test_idle_open_room_is_auto_closed_by_watchdog():
-    """Open rooms whose last_activity_at is older than lobby_idle_timeout_s
-    should be auto-closed by _close_idle_rooms."""
+async def test_idle_watchdog_uses_tiered_timeouts_by_player_count():
+    """1-player lobbies time out at 10 min, 2–3 at 30 min, 4+ at 60 min."""
     conn = await db.connect(":memory:")
     await db.init_schema(conn)
     sink = _Sink()
-    cfg = game.GameConfig(lobby_idle_timeout_s=600)
+    cfg = game.GameConfig(
+        lobby_idle_timeout_s=600,         # 10 min
+        lobby_idle_timeout_medium_s=1800, # 30 min
+        lobby_idle_timeout_large_s=3600,  # 60 min
+    )
     eng = game.GameEngine(
         conn=conn, llm=_LLM(), emit=sink, config=cfg, rng=random.Random(0)
     )
-    # Create a room with last_activity_at far in the past.
     now = int(time.time())
-    stale = now - 700  # 11.7 min ago
-    await db.insert_room(
-        conn, room_id="rIdle", host_user_id=1, mode="solo", group_chat_id=None,
-        invite_token="tIdle", created_at=stale,
-    )
-    # Force last_activity_at into the past (insert_room sets it to created_at,
-    # but we want to ensure the threshold logic is what's working).
-    await conn.execute(
-        "UPDATE room SET last_activity_at = ? WHERE id = ?", (stale, "rIdle"),
-    )
-    await conn.commit()
 
-    # And one fresh room that should NOT be closed.
-    await db.insert_room(
-        conn, room_id="rFresh", host_user_id=2, mode="solo", group_chat_id=None,
-        invite_token="tFresh", created_at=now,
-    )
+    async def _seed(room_id: str, players: int, idle_secs: int) -> None:
+        await db.insert_room(
+            conn, room_id=room_id, host_user_id=players,
+            mode="solo", group_chat_id=None,
+            invite_token=f"tok{room_id}", created_at=now - idle_secs,
+        )
+        await conn.execute(
+            "UPDATE room SET last_activity_at = ? WHERE id = ?",
+            (now - idle_secs, room_id),
+        )
+        for uid in range(1, players + 1):
+            await db.insert_player(
+                conn, room_id=room_id, user_id=uid * 100 + players,
+                display_name=f"U{uid}", joined_at=now - idle_secs,
+            )
+        await conn.commit()
+
+    # 1-player room idle 11 min → should close (>10 min threshold).
+    await _seed("solo_stale", players=1, idle_secs=11 * 60)
+    # 1-player room idle 5 min → should NOT close.
+    await _seed("solo_fresh", players=1, idle_secs=5 * 60)
+    # 2-player room idle 11 min → should NOT close (under 30-min threshold).
+    await _seed("med_safe", players=2, idle_secs=11 * 60)
+    # 3-player room idle 31 min → should close (over 30-min threshold).
+    await _seed("med_stale", players=3, idle_secs=31 * 60)
+    # 4-player room idle 31 min → should NOT close (under 60-min threshold).
+    await _seed("large_safe", players=4, idle_secs=31 * 60)
+    # 5-player room idle 61 min → should close.
+    await _seed("large_stale", players=5, idle_secs=61 * 60)
 
     await eng._close_idle_rooms()
 
-    stale_after = await db.get_room(conn, "rIdle")
-    fresh_after = await db.get_room(conn, "rFresh")
-    assert stale_after.status == "closed", "stale open room must be closed"
-    assert fresh_after.status == "open", "fresh open room must NOT be closed"
-    # Should have emitted a BroadcastRoomClosed for the stale one.
-    closed_events = [e for e in sink.events if isinstance(e, game.BroadcastRoomClosed)]
-    assert len(closed_events) == 1
-    assert closed_events[0].room_id == "rIdle"
+    statuses = {
+        rid: (await db.get_room(conn, rid)).status
+        for rid in ("solo_stale", "solo_fresh", "med_safe", "med_stale", "large_safe", "large_stale")
+    }
+    assert statuses["solo_stale"] == "closed"
+    assert statuses["solo_fresh"] == "open"
+    assert statuses["med_safe"] == "open"
+    assert statuses["med_stale"] == "closed"
+    assert statuses["large_safe"] == "open"
+    assert statuses["large_stale"] == "closed"
     await conn.close()
+
+
+def test_lobby_timeout_picker_returns_correct_tier():
+    cfg = game.GameConfig(
+        lobby_idle_timeout_s=600,
+        lobby_idle_timeout_medium_s=1800,
+        lobby_idle_timeout_large_s=3600,
+    )
+    eng = game.GameEngine(
+        conn=None, llm=None, emit=None, config=cfg, rng=random.Random(0),
+    )
+    assert eng._lobby_idle_timeout_for(0) == 600
+    assert eng._lobby_idle_timeout_for(1) == 600
+    assert eng._lobby_idle_timeout_for(2) == 1800
+    assert eng._lobby_idle_timeout_for(3) == 1800
+    assert eng._lobby_idle_timeout_for(4) == 3600
+    assert eng._lobby_idle_timeout_for(10) == 3600
 
 
 async def test_insert_player_clears_left_at_on_rejoin():

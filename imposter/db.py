@@ -332,15 +332,10 @@ async def count_players_in_room(conn: aiosqlite.Connection, room_id: str) -> int
     return int(row["c"])
 
 
-async def list_open_rooms_idle_since(
-    conn: aiosqlite.Connection, threshold: int
-) -> list[Room]:
-    """Return open rooms whose last_activity_at is older than `threshold`
-    (a unix-seconds timestamp). Used by the idle-room watchdog."""
-    cur = await conn.execute(
-        "SELECT * FROM room WHERE status = 'open' AND last_activity_at < ?",
-        (threshold,),
-    )
+async def list_open_rooms(conn: aiosqlite.Connection) -> list[Room]:
+    """Return all rooms in `open` status. Used by the idle-room watchdog,
+    which applies a per-room threshold based on player count."""
+    cur = await conn.execute("SELECT * FROM room WHERE status = 'open'")
     rows = await cur.fetchall()
     return [_row_to_room(r) for r in rows if _row_to_room(r) is not None]
 
