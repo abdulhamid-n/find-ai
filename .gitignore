@@ -9,3 +9,7 @@ venv/
 .pytest_cache/
 *.egg-info/
 dist/
+
+# Per-project state for the `remember` Claude Code plugin (logs, save-session
+# tmp). The plugin's hooks write here on every tool call.
+.remember/
