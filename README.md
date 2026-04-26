@@ -1,47 +1,38 @@
-# Imposter
+# Find AI
 
-Multiplayer Turing-test party game. Find the AI hiding among the human players — like Among Us, but the impostor is an LLM and the evidence is how it writes.
+A Telegram multiplayer Turing-test party game. Find the AI hiding among your friends — like Among Us, but the impostor is an LLM and the evidence is how it writes.
+
+Live as `@findaibot` on Telegram.
 
 ## How it works
 
-Everyone in the room answers the same set of questions. When answers are revealed, players vote on which responses sound most AI-ish. The AI is trying to pass as human; the humans are trying to out it.
+You and at least 3 friends join a room (DM the bot, or add it to a group). Everyone gets the same question privately each round and has 45 seconds to type an answer. One of you is secretly an AI generating its answer alongside yours, sees what humans wrote, and tries to blend in.
 
-## Rules so far
+After all answers are revealed under random fake names, you discuss for 45 seconds and then vote on who you think is the AI. Vote correctly = +1 point. Repeat for as many rounds as the host picked (3 / 5 / 7 / 10), then a final reveal + leaderboard.
 
-- Minimum 4 players.
-- Every player gets a random, unchangeable display name. No one picks their own — this closes a leak channel where the AI might otherwise tip its hand with an odd name choice.
-- The AI is given a culturally-appropriate name that fits the lobby, so it doesn't stand out.
-- The host generates an invite link; others join through it.
-- Everyone votes each round.
+## Features
 
-## AI model (undecided)
-
-- Gemini 3.1 Flash Lite
-- Claude (tier TBD)
-
-## Open questions for planning
-
-- Round structure: single vote, or multi-round elimination like Among Us?
-- Where do questions come from — pre-written bank, LLM-generated per game, or mix?
-- Answer time limits, and how we pace the AI so it doesn't answer too fast or too slow.
-- Scoring and win conditions for both sides.
-- Platform: web, Telegram bot, Discord bot, native?
-- Anti-cheat: what stops a human from secretly using their own LLM to answer?
-- Always one AI, or scales with lobby size?
+- **Two ways to play:** add the bot to a Telegram group, or share an invite link from a DM-mode room.
+- **8 question themes:** Light, What If, Hot Takes, Absurd, Confess, Games, Nostalgia, Deep — host picks per room.
+- **Configurable rounds:** 3, 5, 7, or 10 per game.
+- **Per-round voting** with score accumulation across rounds.
+- **Live answer countdown** that ticks down in your DM and stays visible after you submit.
+- **Auto-close idle rooms** (10 min for solo lobbies, 30 min for 2–3 players, 60 min for 4+).
+- **Pluggable LLM:** OpenRouter (default — Sonnet 4.6), Anthropic, or Google Gemini.
+- **Crash-safe** game state with SQLite + on-restart resume.
 
 ## Running locally
 
 ```bash
-git clone https://github.com/YOUR/imposter.git
-cd imposter
+git clone https://github.com/abdulhamid-n/find-ai.git
+cd find-ai
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 
-export TELEGRAM_TOKEN=your-bot-token
-export ANTHROPIC_API_KEY=your-anthropic-key
-export BOT_USERNAME=your_bot_without_at
-export DB_PATH=./imposter.db
+cp .env.example .env
+# Edit .env with your TELEGRAM_TOKEN, BOT_USERNAME, and an LLM key
+# (OPENROUTER_API_KEY recommended).
 
 python -m imposter.bot
 ```
@@ -68,3 +59,7 @@ git add data/questions.json && git commit -m "Regenerate question bank"
 
 - Design spec: [`docs/superpowers/specs/2026-04-24-imposter-design.md`](docs/superpowers/specs/2026-04-24-imposter-design.md)
 - Implementation plan: [`docs/superpowers/plans/2026-04-24-imposter-implementation.md`](docs/superpowers/plans/2026-04-24-imposter-implementation.md)
+
+## Tech stack
+
+Python 3.12 · `python-telegram-bot` · SQLite · OpenRouter / Anthropic / Google Gemini · `openai` / `anthropic` / `google-genai` SDKs.
