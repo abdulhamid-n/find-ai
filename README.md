@@ -1,8 +1,19 @@
 # Find AI
 
-A Telegram multiplayer Turing-test party game. Find the AI hiding among your friends — like Among Us, but the impostor is an LLM and the evidence is how it writes.
+<p align="center">
+  <img src="avatar.png" alt="Find AI Bot avatar" width="180">
+</p>
 
-Live as `@findaibot` on Telegram.
+<p align="center">
+  <a href="https://t.me/findaibot"><b>@findaibot</b></a> on Telegram
+</p>
+
+A multiplayer Turing-test party game. Find the AI hiding among your friends — like Among Us, but the impostor is an LLM and the evidence is how it writes.
+
+<p align="center">
+  <img src="assets/tutorial/01.png" alt="Game intro slide" width="320">
+  <img src="assets/tutorial/06.png" alt="Voting and scoring slide" width="320">
+</p>
 
 ## How it works
 
